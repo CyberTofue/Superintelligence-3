@@ -1,5 +1,11 @@
 # Superintelligence 3
 
+![Python](https://img.shields.io/badge/python-3.10%2B-3776ab)
+![PyTorch](https://img.shields.io/badge/pytorch-2.4%2B-ee4c2c)
+![Params](https://img.shields.io/badge/params-349.1M-d97706)
+![Context](https://img.shields.io/badge/context-8K-0284c7)
+![License](https://img.shields.io/badge/license-Apache--2.0-65a30d)
+
 A 349.1M reasoning language model with a state-of-the-art architecture, built from scratch in PyTorch.
 
 Superintelligence 3 is the third model in the Superintelligence ecosystem, with each model designed to reach the reasoning frontier for its size.
