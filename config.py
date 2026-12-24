@@ -21,6 +21,7 @@ class Config:
     sandwich_norm: bool = True
     value_residual: bool = True
     gated_attention: bool = True
+    attn_res_blocks: int = 7
     use_mtp: bool = True
     mtp_loss_weight: float = 0.1
 
@@ -38,6 +39,8 @@ class Config:
     muon_weight_decay: float = 0.1
     muon_cautious_wd: bool = True
     muon_ortho: str = "polar_switch"
+    muon_normuon: bool = True
+    muon_beta2: float = 0.95
     warmup_steps: int = 2000
     cooldown_fraction: float = 0.1
     phase1_fraction: float = 0.7
@@ -88,6 +91,9 @@ class Config:
     grpo_kl_coef: float = 0.01
     grpo_clip_eps: float = 0.2
     grpo_clip_eps_high: float = 0.28
+    grpo_loss_type: str = "sapo"
+    grpo_tau_pos: float = 1.0
+    grpo_tau_neg: float = 1.05
     grpo_format_reward: float = 0.1
     grpo_budget_penalty: float = 0.25
     grpo_low_budget: int = 320

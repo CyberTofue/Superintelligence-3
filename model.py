@@ -195,10 +195,28 @@ class MLP(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+class BlockAttnRes(nn.Module):
+    def __init__(self, dim: int):
+        super().__init__()
+        self.key_norm = RMSNorm(dim)
+        self.query = nn.Parameter(torch.zeros(dim))
+
+    def forward(self, blocks: list[torch.Tensor], partial: torch.Tensor | None) -> torch.Tensor:
+        sources = blocks if partial is None else blocks + [partial]
+        if len(sources) == 1:
+            return sources[0]
+        V = torch.stack(sources, dim=0)
+        K = self.key_norm(V)
+        logits = torch.einsum("d,mbtd->mbt", self.query.float(), K.float())
+        alpha = logits.softmax(dim=0)
+        return torch.einsum("mbt,mbtd->btd", alpha, V.float()).to(dtype=V.dtype)
+
+
 class Block(nn.Module):
     def __init__(self, cfg: Config, *, local: bool = False, layer_idx: int = 0):
         super().__init__()
         self.local = local
+        self.use_attn_res = int(getattr(cfg, "attn_res_blocks", 0)) > 0
         self.attn_norm = RMSNorm(cfg.d_model)
         self.attn = Attention(cfg, local=local, layer_idx=layer_idx)
         sandwich = bool(getattr(cfg, "sandwich_norm", False))
@@ -207,10 +225,13 @@ class Block(nn.Module):
         self.mlp = MLP(cfg)
         self.post_mlp_norm = RMSNorm(cfg.d_model) if sandwich else nn.Identity()
         self.drop = nn.Dropout(cfg.dropout)
+        if self.use_attn_res:
+            self.attn_res_a = BlockAttnRes(cfg.d_model)
+            self.attn_res_m = BlockAttnRes(cfg.d_model)
 
     def forward(
         self,
-        x: torch.Tensor,
+        x: torch.Tensor | None,
         rope: RoPE,
         *,
         pos_offset: int = 0,
@@ -220,7 +241,26 @@ class Block(nn.Module):
         v0: torch.Tensor | None = None,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         use_cache: bool = False,
+        blocks: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None]:
+        if self.use_attn_res and blocks is not None:
+            attn_in = self.attn_res_a(blocks, x)
+            attn_out, v0, present_kv = self.attn(
+                self.attn_norm(attn_in),
+                rope,
+                pos_offset=pos_offset,
+                global_mask=global_mask,
+                local_mask=local_mask,
+                block_mask=block_mask,
+                v0=v0,
+                past_kv=past_kv,
+                use_cache=use_cache,
+            )
+            delta_a = self.drop(self.post_attn_norm(attn_out))
+            partial = delta_a if x is None else (x + delta_a)
+            mlp_in = self.attn_res_m(blocks, partial)
+            partial = partial + self.drop(self.post_mlp_norm(self.mlp(self.mlp_norm(mlp_in))))
+            return partial, v0, present_kv
         attn_out, v0, present_kv = self.attn(
             self.attn_norm(x),
             rope,
@@ -280,6 +320,8 @@ class Model(nn.Module):
             )
             for i in range(cfg.n_layers)
         ])
+        self.attn_res_blocks = max(0, int(getattr(cfg, "attn_res_blocks", 0)))
+        self.final_attn_res = BlockAttnRes(cfg.d_model) if self.attn_res_blocks > 0 else None
         self.norm = RMSNorm(cfg.d_model)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
         self.mtp = MTPHead(cfg) if bool(getattr(cfg, "use_mtp", False)) else None
@@ -356,23 +398,50 @@ class Model(nn.Module):
 
         v0 = None
         present_key_values = [] if use_cache else None
-        for i, layer in enumerate(self.layers):
-            rope = self.rope_local if layer.local else self.rope_global
-            layer_past = past_key_values[i] if past_key_values is not None else None
-            layer_bm = local_bm if layer.local else global_bm
-            x, v0, present_kv = layer(
-                x,
-                rope,
-                pos_offset=pos_offset,
-                global_mask=global_mask,
-                local_mask=local_mask,
-                block_mask=layer_bm,
-                v0=v0,
-                past_kv=layer_past,
-                use_cache=use_cache,
-            )
-            if use_cache:
-                present_key_values.append(present_kv)
+        if self.attn_res_blocks > 0:
+            block_size = max(1, math.ceil(self.cfg.n_layers / self.attn_res_blocks))
+            blocks = [x]
+            partial = None
+            for i, layer in enumerate(self.layers):
+                rope = self.rope_local if layer.local else self.rope_global
+                layer_past = past_key_values[i] if past_key_values is not None else None
+                layer_bm = local_bm if layer.local else global_bm
+                partial, v0, present_kv = layer(
+                    partial,
+                    rope,
+                    pos_offset=pos_offset,
+                    global_mask=global_mask,
+                    local_mask=local_mask,
+                    block_mask=layer_bm,
+                    v0=v0,
+                    past_kv=layer_past,
+                    use_cache=use_cache,
+                    blocks=blocks,
+                )
+                if use_cache:
+                    present_key_values.append(present_kv)
+                if (i + 1) % block_size == 0 and (i + 1) < self.cfg.n_layers:
+                    blocks.append(partial)
+                    partial = None
+            x = self.final_attn_res(blocks, partial)
+        else:
+            for i, layer in enumerate(self.layers):
+                rope = self.rope_local if layer.local else self.rope_global
+                layer_past = past_key_values[i] if past_key_values is not None else None
+                layer_bm = local_bm if layer.local else global_bm
+                x, v0, present_kv = layer(
+                    x,
+                    rope,
+                    pos_offset=pos_offset,
+                    global_mask=global_mask,
+                    local_mask=local_mask,
+                    block_mask=layer_bm,
+                    v0=v0,
+                    past_kv=layer_past,
+                    use_cache=use_cache,
+                )
+                if use_cache:
+                    present_key_values.append(present_kv)
 
         logits = self._project_logits(x)
         if return_mtp and self.mtp is not None and T > 1:

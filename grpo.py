@@ -501,6 +501,9 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
     min_ratio = cfg.grpo_min_lr / cfg.grpo_lr if cfg.grpo_lr > 0 else 1.0
     clip_eps_low = cfg.grpo_clip_eps
     clip_eps_high = getattr(cfg, "grpo_clip_eps_high", cfg.grpo_clip_eps)
+    loss_type = str(getattr(cfg, "grpo_loss_type", "sapo"))
+    tau_pos = float(getattr(cfg, "grpo_tau_pos", 1.0))
+    tau_neg = float(getattr(cfg, "grpo_tau_neg", 1.05))
     max_resample_factor = max(1, getattr(cfg, "grpo_max_resample_factor", 4))
     eval_interval = getattr(cfg, "grpo_eval_interval", 25)
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
@@ -563,7 +566,8 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
             advantages = (rewards - rewards.mean()).tolist()
             active_groups.append((prompt_ids, rollouts, advantages))
         total_tokens = sum(int(old_logp.numel()) for _, rollouts, _ in active_groups for _, old_logp, _, _ in rollouts)
-        if total_tokens > 0:
+        total_seqs = sum(len(rollouts) for _, rollouts, _ in active_groups)
+        if total_tokens > 0 and total_seqs > 0:
             for prompt_ids, rollouts, advantages in active_groups:
                 for (comp_ids, old_logp, ref_logp, _), adv in zip(rollouts, advantages):
                     adv_t = torch.tensor(adv, dtype=torch.float32, device=device)
@@ -571,15 +575,32 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                         new_logp = _completion_logprobs(model, prompt_ids, comp_ids, device)
                         if new_logp.numel() == 0:
                             continue
-                        ratio = torch.exp((new_logp - old_logp).clamp(min=-20.0, max=20.0))
-                        pg_tok = -torch.min(
-                            ratio * adv_t,
-                            torch.clamp(ratio, 1.0 - clip_eps_low, 1.0 + clip_eps_high) * adv_t,
-                        )
                         kl_tok = _kl_k3(new_logp, ref_logp)
-                        tok_loss_sum = (pg_tok + cfg.grpo_kl_coef * kl_tok).sum()
-                    (tok_loss_sum / total_tokens).backward()
-                    loss_sum += float(tok_loss_sum.item())
+                        if loss_type == "sapo":
+                            ratio = torch.exp((new_logp - old_logp).clamp(min=-20.0, max=20.0))
+                            tau = tau_pos if adv >= 0.0 else tau_neg
+                            pg_tok = -(4.0 / tau) * torch.sigmoid(tau * (ratio - 1.0)) * adv_t
+                            tok_loss_sum = (pg_tok + cfg.grpo_kl_coef * kl_tok).sum()
+                            loss_piece = tok_loss_sum / total_tokens
+                            loss_sum += float(tok_loss_sum.item())
+                        elif loss_type == "gspo":
+                            seq_ratio = torch.exp((new_logp - old_logp).mean().clamp(min=-20.0, max=20.0))
+                            pg_seq = -torch.min(
+                                seq_ratio * adv_t,
+                                torch.clamp(seq_ratio, 1.0 - clip_eps_low, 1.0 + clip_eps_high) * adv_t,
+                            )
+                            loss_piece = pg_seq / total_seqs + (cfg.grpo_kl_coef * kl_tok.sum()) / total_tokens
+                            loss_sum += float(loss_piece.item()) * total_tokens
+                        else:
+                            ratio = torch.exp((new_logp - old_logp).clamp(min=-20.0, max=20.0))
+                            pg_tok = -torch.min(
+                                ratio * adv_t,
+                                torch.clamp(ratio, 1.0 - clip_eps_low, 1.0 + clip_eps_high) * adv_t,
+                            )
+                            tok_loss_sum = (pg_tok + cfg.grpo_kl_coef * kl_tok).sum()
+                            loss_piece = tok_loss_sum / total_tokens
+                            loss_sum += float(tok_loss_sum.item())
+                    loss_piece.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             optimizer.step()
         last_completed = step

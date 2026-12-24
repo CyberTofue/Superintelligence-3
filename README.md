@@ -1,12 +1,13 @@
 # Superintelligence 3
 
-A 349.0M reasoning language model with a state-of-the-art architecture, built from scratch in PyTorch.
+A 349.1M reasoning language model with a state-of-the-art architecture, built from scratch in PyTorch.
 
 Superintelligence 3 is the third model in the Superintelligence ecosystem, with each model designed to reach the reasoning frontier for its size.
 
 ## Architecture
 
-- 349.0M parameter deep-and-thin decoder-only transformer (28 layers, d_model 1024, 16Q/4KV 4:1 GQA, 8192 context)
+- 349.1M parameter deep-and-thin decoder-only transformer (28 layers, d_model 1024, 16Q/4KV 4:1 GQA, 8192 context)
+- Block Attention Residuals (Block AttnRes across 7 depth blocks) replacing fixed residual addition with learned depth-wise softmax attention
 - Sandwich RMSNorm (pre- and post-sublayer), SwiGLU (d_ff 2816), and tied embeddings
 - Dual-base shared RoPE (theta 10k local / 500k global)
 - Grouped-query attention with QK normalization, Value Residual connections, and head-specific Gated Attention
@@ -14,13 +15,13 @@ Superintelligence 3 is the third model in the Superintelligence ecosystem, with 
 - DeepSeek-V3 style Multi-Token Prediction (MTP) auxiliary head during pretraining (discarded at inference for zero overhead)
 - Native KV-cache support for fast generation and RL rollouts
 - Final logit soft-capping (30.0)
-- Polar Switch (PS2-55) Muon with Cautious Weight Decay + fused AdamW, WSD schedule, and native multi-GPU DDP (`torchrun`) support
+- NorMuon (neuron-wise normalized) with Polar Switch (PS2-55) orthogonalization and Cautious Weight Decay + fused AdamW, `1-sqrt` WSD schedule, and native multi-GPU DDP (`torchrun`) support
 
 ## Training Pipeline
 
 1. **Pretraining**: 100B tokens across a 70/30 two-phase curriculum of general, educational, math, code, and reasoning data with MTP lookahead loss, local `data/` caching, intra-document attention and boundary loss masking, background prefetching, and instant resume.
 2. **Supervised Fine-Tuning**: length-filtered, effort-bucketed all-domain CoT distillation (GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, AI2 ARC) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`) with prompt loss masking and held-out validation checkpointing.
-3. **Reasoning RL**: budget-aware Dr. GRPO + DAPO (unbiased zero-mean advantages, global token-level loss, asymmetric Clip-Higher, dynamic sampling, batched KV-cached rollouts, accuracy + format + effort-budget rewards, held-out GSM8K/MATH/ARC + WikiText-103 eval).
+3. **Reasoning RL**: budget-aware SAPO (Soft Adaptive Policy Optimization) + Dr. GRPO + DAPO (smooth asymmetric temperature-gated trust regions, unbiased zero-mean advantages, dynamic sampling, batched KV-cached rollouts, accuracy + format + effort-budget rewards, held-out GSM8K/MATH/ARC + WikiText-103 eval).
 
 ## Reasoning Effort Levels
 
@@ -39,10 +40,10 @@ Control reasoning depth at inference time via the system prompt:
 | `config.py` | Model, MTP, optimizer, effort-budget, and training configuration |
 | `tokenizer.py` | Phi-3 tokenizer loader with local `data/` caching |
 | `data.py` | Streaming data mixture, local caching, prefetching, and validation loader |
-| `model.py` | Transformer architecture with MTP, FlexAttention, and KV cache |
-| `train.py` | Single-GPU / DDP pretraining, Polar Switch CWD Muon, eval, and sampling |
+| `model.py` | Transformer architecture with Block AttnRes, MTP, FlexAttention, and KV cache |
+| `train.py` | Single-GPU / DDP pretraining, NorMuon Polar Switch + CWD, `1-sqrt` WSD, eval, and sampling |
 | `sft.py` | Length-filtered, effort-bucketed math/code/science CoT distillation SFT |
-| `grpo.py` | Budget-aware Dr. GRPO + DAPO reasoning post-training |
+| `grpo.py` | Budget-aware SAPO + Dr. GRPO + DAPO reasoning post-training |
 | `checkpoints.py` | Checkpoint saving, loading, and stage tracking |
 | `export.py` | Hugging Face export (automatically strips pretraining-only MTP head) |
 
