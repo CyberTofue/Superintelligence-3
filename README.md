@@ -40,7 +40,7 @@
 ## Training Pipeline
 
 1. **Pretraining**: 100B tokens across a 70/30 two-phase curriculum of general, educational, math, code, and reasoning data with MTP lookahead loss, local `data/` caching, intra-document attention and boundary loss masking, background prefetching, and instant resume.
-2. **Supervised Fine-Tuning**: 7-source all-domain effort-bucketed CoT and chat distillation (GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, AI2 ARC, plus Llama-Nemotron Chat and multi-turn SmolTalk) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`) with per-turn assistant loss masking and held-out validation checkpointing.
+2. **Supervised Fine-Tuning**: 7-source all-domain effort-bucketed CoT and chat distillation (GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, AI2 ARC, plus Llama-Nemotron Chat and multi-turn SmolTalk2) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`) with per-turn assistant loss masking and held-out validation checkpointing.
 3. **Reasoning RL**: budget-aware SAPO (Soft Adaptive Policy Optimization) + Dr. GRPO + DAPO (smooth asymmetric temperature-gated trust regions, unbiased zero-mean advantages, dynamic sampling, batched KV-cached rollouts, accuracy + format + effort-budget rewards, held-out GSM8K/MATH/ARC + WikiText-103 eval).
 
 ## Reasoning Effort Levels
