@@ -14,7 +14,7 @@ Superintelligence 3 is the third model in the Superintelligence ecosystem, with 
 - DeepSeek-V3 style Multi-Token Prediction (MTP) auxiliary head during pretraining (discarded at inference for zero overhead)
 - Native KV-cache support for fast generation and RL rollouts
 - Final logit soft-capping (30.0)
-- Polar Express Muon with Cautious Weight Decay + fused AdamW, WSD schedule, and native multi-GPU DDP (`torchrun`) support
+- Polar Switch (PS2-55) Muon with Cautious Weight Decay + fused AdamW, WSD schedule, and native multi-GPU DDP (`torchrun`) support
 
 ## Training Pipeline
 
@@ -40,7 +40,7 @@ Control reasoning depth at inference time via the system prompt:
 | `tokenizer.py` | Phi-3 tokenizer loader with local `data/` caching |
 | `data.py` | Streaming data mixture, local caching, prefetching, and validation loader |
 | `model.py` | Transformer architecture with MTP, FlexAttention, and KV cache |
-| `train.py` | Single-GPU / DDP pretraining, Polar Express CWD Muon, eval, and sampling |
+| `train.py` | Single-GPU / DDP pretraining, Polar Switch CWD Muon, eval, and sampling |
 | `sft.py` | Length-filtered, effort-bucketed math/code/science CoT distillation SFT |
 | `grpo.py` | Budget-aware Dr. GRPO + DAPO reasoning post-training |
 | `checkpoints.py` | Checkpoint saving, loading, and stage tracking |
