@@ -1,0 +1,90 @@
+# Superintelligence 3
+
+A 349.0M reasoning language model with a state-of-the-art architecture, built from scratch in PyTorch.
+
+Superintelligence 3 is the third model in the Superintelligence ecosystem, with each model designed to reach the reasoning frontier for its size.
+
+## Architecture
+
+- 349.0M parameter deep-and-thin decoder-only transformer (28 layers, d_model 1024, 16Q/4KV 4:1 GQA, 8192 context)
+- Sandwich RMSNorm (pre- and post-sublayer), SwiGLU (d_ff 2816), and tied embeddings
+- Dual-base shared RoPE (theta 10k local / 500k global)
+- Grouped-query attention with QK normalization, Value Residual connections, and head-specific Gated Attention
+- Hybrid sliding-window (1024) and global attention (every 4th layer, including final layer) with fused intra-document FlexAttention masking
+- DeepSeek-V3 style Multi-Token Prediction (MTP) auxiliary head during pretraining (discarded at inference for zero overhead)
+- Native KV-cache support for fast generation and RL rollouts
+- Final logit soft-capping (30.0)
+- Polar Express Muon with Cautious Weight Decay + fused AdamW, WSD schedule, and native multi-GPU DDP (`torchrun`) support
+
+## Training Pipeline
+
+1. **Pretraining**: 100B tokens across a 70/30 two-phase curriculum of general, educational, math, code, and reasoning data with MTP lookahead loss, local `data/` caching, intra-document attention and boundary loss masking, background prefetching, and instant resume.
+2. **Supervised Fine-Tuning**: length-filtered, effort-bucketed all-domain CoT distillation (GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, AI2 ARC) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`) with prompt loss masking and held-out validation checkpointing.
+3. **Reasoning RL**: budget-aware Dr. GRPO + DAPO (unbiased zero-mean advantages, global token-level loss, asymmetric Clip-Higher, dynamic sampling, batched KV-cached rollouts, accuracy + format + effort-budget rewards, held-out GSM8K/MATH/ARC + WikiText-103 eval).
+
+## Reasoning Effort Levels
+
+Control reasoning depth at inference time via the system prompt:
+
+- `Reasoning effort: none` (direct final answer with empty `<think></think>`)
+- `Reasoning effort: low` (concise reasoning)
+- `Reasoning effort: medium` (balanced step-by-step reasoning)
+- `Reasoning effort: high` (deep multi-step reasoning up to 8K context)
+
+## Project Structure
+
+| File | Purpose |
+|---|---|
+| `main.py` | Entry point, DDP setup, and automatic stage orchestration |
+| `config.py` | Model, MTP, optimizer, effort-budget, and training configuration |
+| `tokenizer.py` | Phi-3 tokenizer loader with local `data/` caching |
+| `data.py` | Streaming data mixture, local caching, prefetching, and validation loader |
+| `model.py` | Transformer architecture with MTP, FlexAttention, and KV cache |
+| `train.py` | Single-GPU / DDP pretraining, Polar Express CWD Muon, eval, and sampling |
+| `sft.py` | Length-filtered, effort-bucketed math/code/science CoT distillation SFT |
+| `grpo.py` | Budget-aware Dr. GRPO + DAPO reasoning post-training |
+| `checkpoints.py` | Checkpoint saving, loading, and stage tracking |
+| `export.py` | Hugging Face export (automatically strips pretraining-only MTP head) |
+
+## Quickstart
+
+Clone the repository:
+
+```bash
+git clone https://github.com/CyberTofue/Superintelligence-3.git
+cd Superintelligence-3
+```
+
+Install dependencies (use a CUDA-enabled PyTorch build for GPU training):
+
+```bash
+python -m pip install torch datasets transformers safetensors
+```
+
+Optional: set `HF_TOKEN` for higher Hugging Face Hub rate limits and faster dataset downloads.
+
+Run on a single GPU:
+
+```bash
+python main.py
+```
+
+Or run on an 8-GPU node with DDP:
+
+```bash
+torchrun --nproc_per_node=8 main.py
+```
+
+All downloaded datasets, stream caches, manifests, and tokenizer files are stored under `data/` and reused across runs.
+
+## Export
+
+```bash
+python export.py
+```
+
+Exports the latest completed checkpoint in Hugging Face format, ready for inference and `trust_remote_code` loading.
+
+## Configuration
+
+All tuning parameters live in `config.py`. Paths are relative for portability across machines.
