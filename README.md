@@ -9,7 +9,7 @@
 <h1 align="center">Superintelligence 3</h1>
 
 <p align="center">
-  A 349.1M reasoning language model with a state-of-the-art architecture, built from scratch in PyTorch.
+  349.1M frontier reasoning language model.
 </p>
 
 <p align="center">
