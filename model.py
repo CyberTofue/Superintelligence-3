@@ -405,7 +405,19 @@ class Model(nn.Module):
         local_bm = block_masks[1] if block_masks is not None else None
         has_local = self.cfg.sliding_window > 0 and self.cfg.global_attention_every > 1
         if T > 1 and block_masks is None:
-            if past_len > 0:
+            if key_padding_mask is not None and not bool(key_padding_mask.all().item()):
+                q_pos = torch.arange(past_len, kv_len, device=x.device)
+                k_pos = torch.arange(kv_len, device=x.device)
+                causal = k_pos[None, :] <= q_pos[:, None]
+                k_valid = key_padding_mask[:, None, None, :]
+                q_valid = key_padding_mask[:, past_len:kv_len]
+                diag = k_pos[None, :] == q_pos[:, None]
+                safe_self = (~q_valid[:, None, :, None]) & diag[None, None, :, :]
+                global_mask = (causal[None, None, :, :] & k_valid) | safe_self
+                if has_local:
+                    win = k_pos[None, :] >= q_pos[:, None] - (self.cfg.sliding_window - 1)
+                    local_mask = (causal[None, None, :, :] & win[None, None, :, :] & k_valid) | safe_self
+            elif past_len > 0:
                 q_pos = torch.arange(past_len, kv_len, device=x.device)
                 k_pos = torch.arange(kv_len, device=x.device)
                 global_mask = k_pos[None, :] <= q_pos[:, None]
