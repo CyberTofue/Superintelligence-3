@@ -79,12 +79,22 @@ class RoPE(nn.Module):
         self.register_buffer("cos", emb.cos(), persistent=False)
         self.register_buffer("sin", emb.sin(), persistent=False)
 
-    def forward(self, x: torch.Tensor, pos_offset: int = 0) -> torch.Tensor:
-        T = x.shape[-2]
-        if pos_offset + T > self.cos.shape[0]:
-            raise ValueError(f"position range [{pos_offset}, {pos_offset + T}) exceeds max_seq_len {self.cos.shape[0]}")
-        cos = self.cos[pos_offset : pos_offset + T].to(dtype=x.dtype).unsqueeze(0).unsqueeze(0)
-        sin = self.sin[pos_offset : pos_offset + T].to(dtype=x.dtype).unsqueeze(0).unsqueeze(0)
+    def forward(self, x: torch.Tensor, pos_offset: int = 0, pos_ids: torch.Tensor | None = None) -> torch.Tensor:
+        if pos_ids is not None:
+            cos = self.cos[pos_ids].to(dtype=x.dtype)
+            sin = self.sin[pos_ids].to(dtype=x.dtype)
+            if cos.ndim == 2:
+                cos = cos.unsqueeze(1).unsqueeze(2)
+                sin = sin.unsqueeze(1).unsqueeze(2)
+            else:
+                cos = cos.unsqueeze(1)
+                sin = sin.unsqueeze(1)
+        else:
+            T = x.shape[-2]
+            if pos_offset + T > self.cos.shape[0]:
+                raise ValueError(f"position range [{pos_offset}, {pos_offset + T}) exceeds max_seq_len {self.cos.shape[0]}")
+            cos = self.cos[pos_offset : pos_offset + T].to(dtype=x.dtype).unsqueeze(0).unsqueeze(0)
+            sin = self.sin[pos_offset : pos_offset + T].to(dtype=x.dtype).unsqueeze(0).unsqueeze(0)
         half = x.shape[-1] // 2
         rotated = torch.cat((-x[..., half:], x[..., :half]), dim=-1)
         return x * cos + rotated * sin
@@ -121,8 +131,10 @@ class Attention(nn.Module):
         rope: RoPE,
         *,
         pos_offset: int = 0,
+        pos_ids: torch.Tensor | None = None,
         global_mask: torch.Tensor | None = None,
         local_mask: torch.Tensor | None = None,
+        key_padding_mask: torch.Tensor | None = None,
         block_mask=None,
         v0: torch.Tensor | None = None,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -139,8 +151,8 @@ class Attention(nn.Module):
             lam = torch.sigmoid(self.v_lambda).to(dtype=v.dtype)
             v = (1.0 - lam) * v + lam * v0
 
-        q = rope(self.q_norm(q), pos_offset=pos_offset)
-        k = rope(self.k_norm(k), pos_offset=pos_offset)
+        q = rope(self.q_norm(q), pos_offset=pos_offset, pos_ids=pos_ids)
+        k = rope(self.k_norm(k), pos_offset=pos_offset, pos_ids=pos_ids)
 
         if past_kv is not None:
             k = torch.cat((past_kv[0], k), dim=2)
@@ -155,10 +167,10 @@ class Attention(nn.Module):
             if self.window and T == 1 and k.shape[2] > self.window:
                 k_attn = k[:, :, -self.window :]
                 v_attn = v[:, :, -self.window :]
-                attn_mask = None
+                attn_mask = key_padding_mask[:, None, None, -self.window :] if key_padding_mask is not None else None
                 is_causal = False
             elif T == 1 and past_kv is not None:
-                attn_mask = None
+                attn_mask = key_padding_mask[:, None, None, :] if key_padding_mask is not None else None
                 is_causal = False
             else:
                 attn_mask = local_mask if self.window else global_mask
@@ -235,8 +247,10 @@ class Block(nn.Module):
         rope: RoPE,
         *,
         pos_offset: int = 0,
+        pos_ids: torch.Tensor | None = None,
         global_mask: torch.Tensor | None = None,
         local_mask: torch.Tensor | None = None,
+        key_padding_mask: torch.Tensor | None = None,
         block_mask=None,
         v0: torch.Tensor | None = None,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -249,8 +263,10 @@ class Block(nn.Module):
                 self.attn_norm(attn_in),
                 rope,
                 pos_offset=pos_offset,
+                pos_ids=pos_ids,
                 global_mask=global_mask,
                 local_mask=local_mask,
+                key_padding_mask=key_padding_mask,
                 block_mask=block_mask,
                 v0=v0,
                 past_kv=past_kv,
@@ -265,8 +281,10 @@ class Block(nn.Module):
             self.attn_norm(x),
             rope,
             pos_offset=pos_offset,
+            pos_ids=pos_ids,
             global_mask=global_mask,
             local_mask=local_mask,
+            key_padding_mask=key_padding_mask,
             block_mask=block_mask,
             v0=v0,
             past_kv=past_kv,
@@ -351,6 +369,8 @@ class Model(nn.Module):
         input_ids: torch.Tensor,
         pos_offset: int | None = None,
         *,
+        pos_ids: torch.Tensor | None = None,
+        key_padding_mask: torch.Tensor | None = None,
         past_key_values: list[tuple[torch.Tensor, torch.Tensor]] | tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None,
         use_cache: bool = False,
         eos_token_id: int | None = None,
@@ -361,7 +381,7 @@ class Model(nn.Module):
         if pos_offset is None:
             pos_offset = past_len
         T = input_ids.shape[1]
-        if pos_offset + T > self.cfg.max_seq_len:
+        if pos_ids is None and pos_offset + T > self.cfg.max_seq_len:
             raise ValueError(
                 f"sequence end {pos_offset + T} exceeds max_seq_len {self.cfg.max_seq_len}"
             )
@@ -410,8 +430,10 @@ class Model(nn.Module):
                     partial,
                     rope,
                     pos_offset=pos_offset,
+                    pos_ids=pos_ids,
                     global_mask=global_mask,
                     local_mask=local_mask,
+                    key_padding_mask=key_padding_mask,
                     block_mask=layer_bm,
                     v0=v0,
                     past_kv=layer_past,
@@ -433,8 +455,10 @@ class Model(nn.Module):
                     x,
                     rope,
                     pos_offset=pos_offset,
+                    pos_ids=pos_ids,
                     global_mask=global_mask,
                     local_mask=local_mask,
+                    key_padding_mask=key_padding_mask,
                     block_mask=layer_bm,
                     v0=v0,
                     past_kv=layer_past,
