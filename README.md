@@ -40,8 +40,8 @@
 ## Training Pipeline
 
 1. **Pretraining**: 100B tokens across a 70/30 two-phase curriculum of general, educational, math, code, and reasoning data with MTP lookahead loss, local `data/` caching, intra-document attention and boundary loss masking, background prefetching, and instant resume.
-2. **Supervised Fine-Tuning**: 7-source all-domain effort-bucketed CoT and chat distillation (GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, AI2 ARC, plus Llama-Nemotron Chat and multi-turn SmolTalk2) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`) with per-turn assistant loss masking and held-out validation checkpointing.
-3. **Reasoning RL**: budget-aware SAPO (Soft Adaptive Policy Optimization) + Dr. GRPO + DAPO (smooth asymmetric temperature-gated trust regions, unbiased zero-mean advantages, dynamic sampling, batched KV-cached rollouts, accuracy + format + effort-budget rewards, held-out GSM8K/MATH/ARC + WikiText-103 eval).
+2. **Supervised Fine-Tuning**: multi-source effort-bucketed CoT and multi-turn chat distillation (OpenMathInstruct-2, MetaMathQA, GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, SciQ, AI2 ARC, plus Llama-Nemotron Chat and SmolTalk2) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`) with length-sorted microbatching, zero weight decay, per-turn assistant loss masking, held-out validation checkpointing, and live greedy benchmark evals.
+3. **Reasoning RL**: budget-aware SAPO (Soft Adaptive Policy Optimization) + Dr. GRPO + DAPO (smooth asymmetric temperature-gated trust regions, per-sequence normalized loss, strict accuracy-only dynamic sampling, parallel multi-prompt KV-cached rollouts, effort-budget rewards, held-out GSM8K/MATH/ARC + WikiText-103 eval).
 
 ## Reasoning Effort Levels
 
@@ -62,7 +62,7 @@ Control reasoning depth at inference time via the system prompt:
 | `data.py` | Streaming data mixture, local caching, prefetching, and validation loader |
 | `model.py` | Transformer architecture with Block AttnRes, MTP, FlexAttention, and KV cache |
 | `train.py` | Single-GPU / DDP pretraining, NorMuon Polar Switch + CWD, `1-sqrt` WSD, eval, and sampling |
-| `sft.py` | 7-source effort-bucketed math/code/science CoT and multi-turn chat SFT |
+| `sft.py` | Effort-bucketed math/code/science CoT and multi-turn chat SFT with length-sorted batching |
 | `grpo.py` | Budget-aware SAPO + Dr. GRPO + DAPO reasoning post-training |
 | `checkpoints.py` | Checkpoint saving, loading, and stage tracking |
 | `export.py` | Hugging Face export (automatically strips pretraining-only MTP head) |
