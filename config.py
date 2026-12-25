@@ -63,24 +63,28 @@ class Config:
     pretrain_output: str = "checkpoints/pretrain/latest.pt"
     resume_path: str | None = None
 
-    sft_steps: int = 2000
-    sft_lr: float = 6e-5
-    sft_min_lr: float = 6e-6
-    sft_warmup_steps: int = 120
-    sft_eval_interval: int = 100
+    sft_steps: int = 3000
+    sft_lr: float = 1e-4
+    sft_min_lr: float = 5e-6
+    sft_warmup_steps: int = 150
+    sft_eval_interval: int = 250
     sft_eval_steps: int = 8
-    sft_save_interval: int = 100
-    sft_none_fraction: float = 0.15
+    sft_bench_interval: int = 500
+    sft_save_interval: int = 250
+    sft_none_fraction: float = 0.10
     sft_low_max_tokens: int = 256
     sft_medium_max_tokens: int = 1024
     sft_high_max_tokens: int = 4096
-    sft_gsm8k_weight: float = 0.18
-    sft_math_weight: float = 0.16
-    sft_openmath_weight: float = 0.18
-    sft_opencode_weight: float = 0.13
-    sft_science_weight: float = 0.08
-    sft_arc_weight: float = 0.09
-    sft_chat_weight: float = 0.18
+    sft_openmath2_weight: float = 0.20
+    sft_metamath_weight: float = 0.12
+    sft_gsm8k_weight: float = 0.10
+    sft_math_weight: float = 0.12
+    sft_openmath_weight: float = 0.12
+    sft_opencode_weight: float = 0.10
+    sft_science_weight: float = 0.05
+    sft_sciq_weight: float = 0.04
+    sft_arc_weight: float = 0.01
+    sft_chat_weight: float = 0.14
     sft_output: str = "checkpoints/sft/latest.pt"
 
     grpo_steps: int = 2000
@@ -89,7 +93,7 @@ class Config:
     grpo_lr: float = 6e-6
     grpo_min_lr: float = 6e-7
     grpo_warmup_steps: int = 100
-    grpo_kl_coef: float = 0.04
+    grpo_kl_coef: float = 0.005
     grpo_clip_eps: float = 0.2
     grpo_clip_eps_high: float = 0.28
     grpo_loss_type: str = "sapo"
@@ -106,10 +110,10 @@ class Config:
     grpo_rollout_prompts: int = 4
     grpo_eval_interval: int = 100
     grpo_eval_samples: int = 32
-    grpo_gsm8k_weight: float = 0.30
-    grpo_math_weight: float = 0.30
-    grpo_openmath_weight: float = 0.20
-    grpo_arc_weight: float = 0.20
+    grpo_gsm8k_weight: float = 0.40
+    grpo_math_weight: float = 0.35
+    grpo_openmath_weight: float = 0.25
+    grpo_arc_weight: float = 0.0
     grpo_save_interval: int = 100
     grpo_output: str = "checkpoints/grpo/latest.pt"
 
