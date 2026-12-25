@@ -72,14 +72,24 @@ class RMSNorm(nn.Module):
 class RoPE(nn.Module):
     def __init__(self, dim: int, max_seq_len: int, theta: float = 500_000.0):
         super().__init__()
-        inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
-        positions = torch.arange(max_seq_len, dtype=torch.float32)
+        self.dim = dim
+        self.max_seq_len = max_seq_len
+        self.theta = float(theta)
+        self._needs_init = False
+        self._build_cache(None)
+
+    def _build_cache(self, device: torch.device | None) -> None:
+        inv_freq = 1.0 / (self.theta ** (torch.arange(0, self.dim, 2, dtype=torch.float32, device=device) / self.dim))
+        positions = torch.arange(self.max_seq_len, dtype=torch.float32, device=inv_freq.device)
         freqs = torch.outer(positions, inv_freq)
         emb = torch.cat((freqs, freqs), dim=-1)
         self.register_buffer("cos", emb.cos(), persistent=False)
         self.register_buffer("sin", emb.sin(), persistent=False)
+        self._needs_init = self.cos.device.type == "meta"
 
     def forward(self, x: torch.Tensor, pos_offset: int = 0, pos_ids: torch.Tensor | None = None) -> torch.Tensor:
+        if self._needs_init and x.device.type != "meta":
+            self._build_cache(x.device)
         if pos_ids is not None:
             cos = self.cos[pos_ids].to(dtype=x.dtype)
             sin = self.sin[pos_ids].to(dtype=x.dtype)
