@@ -223,15 +223,27 @@ class BlockAttnRes(nn.Module):
         self.key_norm = RMSNorm(dim)
         self.query = nn.Parameter(torch.zeros(dim))
 
-    def forward(self, blocks: list[torch.Tensor], partial: torch.Tensor | None) -> torch.Tensor:
+    def forward(self, blocks: list[torch.Tensor], partial: torch.Tensor | None, block_inv_rms: list[torch.Tensor] | None = None) -> torch.Tensor:
         sources = blocks if partial is None else blocks + [partial]
         if len(sources) == 1:
+            if self.training and torch.is_grad_enabled():
+                return sources[0] + (self.query.sum() + self.key_norm.weight.sum()).to(dtype=sources[0].dtype) * 0.0
             return sources[0]
-        V = torch.stack(sources, dim=0)
-        K = self.key_norm(V)
-        logits = torch.einsum("d,mbtd->mbt", self.query.float(), K.float())
-        alpha = logits.softmax(dim=0)
-        return torch.einsum("mbt,mbtd->btd", alpha, V.float()).to(dtype=V.dtype)
+        dtype = sources[0].dtype
+        w = (self.query.float() * self.key_norm.weight.float()).to(dtype=dtype)
+        eps = self.key_norm.eps
+        logits_list = []
+        for idx, s in enumerate(sources):
+            if block_inv_rms is not None and idx < len(block_inv_rms):
+                inv_rms = block_inv_rms[idx]
+            else:
+                inv_rms = torch.rsqrt((s * s).mean(dim=-1, dtype=torch.float32) + eps)
+            logits_list.append(torch.matmul(s, w).float() * inv_rms)
+        alpha = torch.stack(logits_list, dim=-1).softmax(dim=-1).to(dtype=dtype)
+        out = alpha[..., 0:1] * sources[0]
+        for idx in range(1, len(sources)):
+            out = out + alpha[..., idx : idx + 1] * sources[idx]
+        return out
 
 
 class Block(nn.Module):
@@ -266,9 +278,10 @@ class Block(nn.Module):
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         use_cache: bool = False,
         blocks: list[torch.Tensor] | None = None,
+        block_inv_rms: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None]:
         if self.use_attn_res and blocks is not None:
-            attn_in = self.attn_res_a(blocks, x)
+            attn_in = self.attn_res_a(blocks, x, block_inv_rms=block_inv_rms)
             attn_out, v0, present_kv = self.attn(
                 self.attn_norm(attn_in),
                 rope,
@@ -284,7 +297,7 @@ class Block(nn.Module):
             )
             delta_a = self.drop(self.post_attn_norm(attn_out))
             partial = delta_a if x is None else (x + delta_a)
-            mlp_in = self.attn_res_m(blocks, partial)
+            mlp_in = self.attn_res_m(blocks, partial, block_inv_rms=block_inv_rms)
             partial = partial + self.drop(self.post_mlp_norm(self.mlp(self.mlp_norm(mlp_in))))
             return partial, v0, present_kv
         attn_out, v0, present_kv = self.attn(
@@ -442,7 +455,9 @@ class Model(nn.Module):
         present_key_values = [] if use_cache else None
         if self.attn_res_blocks > 0:
             block_size = max(1, math.ceil(self.cfg.n_layers / self.attn_res_blocks))
+            ar_eps = self.final_attn_res.key_norm.eps
             blocks = [x]
+            block_inv_rms = [torch.rsqrt((x * x).mean(dim=-1, dtype=torch.float32) + ar_eps)]
             partial = None
             for i, layer in enumerate(self.layers):
                 rope = self.rope_local if layer.local else self.rope_global
@@ -461,13 +476,15 @@ class Model(nn.Module):
                     past_kv=layer_past,
                     use_cache=use_cache,
                     blocks=blocks,
+                    block_inv_rms=block_inv_rms,
                 )
                 if use_cache:
                     present_key_values.append(present_kv)
                 if (i + 1) % block_size == 0 and (i + 1) < self.cfg.n_layers:
                     blocks.append(partial)
+                    block_inv_rms.append(torch.rsqrt((partial * partial).mean(dim=-1, dtype=torch.float32) + ar_eps))
                     partial = None
-            x = self.final_attn_res(blocks, partial)
+            x = self.final_attn_res(blocks, partial, block_inv_rms=block_inv_rms)
         else:
             for i, layer in enumerate(self.layers):
                 rope = self.rope_local if layer.local else self.rope_global
