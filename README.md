@@ -63,8 +63,8 @@ Control reasoning depth at inference time via the system prompt:
 | `data.py` | Streaming data mixture, local caching, prefetching, and validation loader |
 | `model.py` | Transformer architecture with Block AttnRes, MTP, FlexAttention, and KV cache |
 | `train.py` | Single-GPU / DDP pretraining, NorMuon Polar Switch + CWD, `1-sqrt` WSD, eval, and sampling |
-| `sft.py` | Adaptive Thinking effort-bucketed CoT and multi-turn chat SFT with length-sorted batching |
-| `grpo.py` | Budget-aware SAPO + Dr. GRPO + DAPO reasoning post-training |
+| `sft.py` | Single-GPU / DDP Adaptive Thinking effort-bucketed CoT and multi-turn chat SFT with length-sorted batching |
+| `grpo.py` | Single-GPU / DDP budget-aware SAPO + Dr. GRPO + DAPO reasoning post-training |
 | `checkpoints.py` | Checkpoint saving, loading, and stage tracking |
 | `export.py` | Hugging Face export (automatically strips pretraining-only MTP head) |
 
