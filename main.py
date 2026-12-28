@@ -50,17 +50,25 @@ def main():
     if is_ddp:
         dist.barrier()
 
-    if is_main and stage_complete(cfg, "pretrain") and not stage_complete(cfg, "sft"):
-        print("Stage: sft")
+    if stage_complete(cfg, "pretrain") and not stage_complete(cfg, "sft"):
+        if is_main:
+            print("Stage: sft")
         latest_sft, _, _ = stage_paths(cfg, "sft")
         checkpoint = latest_sft if os.path.exists(latest_sft) else stage_handoff_path(cfg, "pretrain")
         train_sft(cfg, tokenizer, device, checkpoint=checkpoint)
 
-    if is_main and stage_complete(cfg, "sft") and not stage_complete(cfg, "grpo"):
-        print("Stage: grpo")
+    if is_ddp:
+        dist.barrier()
+
+    if stage_complete(cfg, "sft") and not stage_complete(cfg, "grpo"):
+        if is_main:
+            print("Stage: grpo")
         latest_grpo, _, _ = stage_paths(cfg, "grpo")
         checkpoint = latest_grpo if os.path.exists(latest_grpo) else stage_handoff_path(cfg, "sft")
         train_grpo(cfg, tokenizer, device, checkpoint=checkpoint)
+
+    if is_ddp:
+        dist.barrier()
 
     if is_main and stage_complete(cfg, "grpo"):
         print("Stage: done (grpo checkpoint exists)")
