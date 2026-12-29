@@ -1,4 +1,6 @@
+import ast
 import contextlib
+import json
 import math
 import os
 import random
@@ -102,6 +104,34 @@ _SFT_SMOLTALK2_MT_IF_THINK_SOURCE = Source(
     "multi_turn_reasoning_if_think",
     ("messages",),
 )
+_SFT_SMOLTALK2_SMOLAGENTS_SOURCE = Source(
+    "smoltalk2_smolagents_tool_sft",
+    "HuggingFaceTB/smoltalk2",
+    "SFT",
+    "smolagents_toolcalling_traces_think",
+    ("messages",),
+)
+_SFT_SMOLTALK2_HERMES_TOOL_SOURCE = Source(
+    "smoltalk2_hermes_tool_sft",
+    "HuggingFaceTB/smoltalk2",
+    "SFT",
+    "hermes_function_calling_v1_no_think",
+    ("messages",),
+)
+_SFT_HERMES_REASONING_TOOL_SOURCE = Source(
+    "hermes_reasoning_tool_sft",
+    "interstellarninja/hermes_reasoning_tool_use",
+    None,
+    "train",
+    ("conversations",),
+)
+_SFT_APIGEN_TOOL_SOURCE = Source(
+    "apigen_tool_sft",
+    "argilla/apigen-function-calling",
+    None,
+    "train",
+    ("query", "tools", "answers"),
+)
 _REASONING_CUES = (
     "why",
     "how",
@@ -167,6 +197,196 @@ def _sample_adaptive_effort(rng: random.Random) -> str:
 
 def effort_system_prompt(effort: str) -> str:
     return f"Reasoning effort: {effort}"
+
+
+def _parse_json_or_literal(raw):
+    if isinstance(raw, (dict, list)):
+        return raw
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        return json.loads(s)
+    except Exception:
+        pass
+    try:
+        return ast.literal_eval(s)
+    except Exception:
+        return None
+
+
+def _extract_tools_list(raw_tools) -> list[dict]:
+    if raw_tools is None:
+        return []
+    if isinstance(raw_tools, str):
+        s = raw_tools.strip()
+        m = re.search(r"<tools>\s*(.*?)\s*</tools>", s, flags=re.DOTALL)
+        if m:
+            s = m.group(1).strip()
+        parsed = _parse_json_or_literal(s)
+        if isinstance(parsed, list):
+            return _extract_tools_list(parsed)
+        if isinstance(parsed, dict):
+            return _extract_tools_list([parsed])
+        items: list[dict] = []
+        for line in s.splitlines():
+            obj = _parse_json_or_literal(line)
+            if isinstance(obj, dict):
+                items.extend(_extract_tools_list([obj]))
+        return items
+    if isinstance(raw_tools, list):
+        out: list[dict] = []
+        for item in raw_tools:
+            if isinstance(item, str):
+                out.extend(_extract_tools_list(item))
+            elif isinstance(item, dict):
+                if item.get("type") == "function" and isinstance(item.get("function"), dict) and item["function"].get("name"):
+                    out.append(item)
+                elif item.get("name"):
+                    fn = {
+                        "name": str(item["name"]),
+                        "description": str(item.get("description") or ""),
+                        "parameters": item.get("parameters") if isinstance(item.get("parameters"), dict) else {},
+                    }
+                    out.append({"type": "function", "function": fn})
+        return out
+    return []
+
+
+def format_tools_system_block(tools: list[dict]) -> str:
+    if not tools:
+        return ""
+    lines = [json.dumps(t, ensure_ascii=False) for t in tools]
+    joined = "\n".join(lines)
+    return (
+        "# Tools\n\n"
+        "You may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n"
+        f"<tools>\n{joined}\n</tools>\n\n"
+        "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n"
+        "<tool_call>\n"
+        "{\"name\": \"<function-name>\", \"arguments\": <args-json-object>}\n"
+        "</tool_call>"
+    )
+
+
+def _canonicalize_tool_calls(text: str) -> str | None:
+    pattern = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", flags=re.DOTALL)
+    matches = list(pattern.finditer(text))
+    if not matches:
+        return text
+    parts = []
+    last_end = 0
+    for m in matches:
+        parts.append(text[last_end : m.start()])
+        obj = _parse_json_or_literal(m.group(1))
+        if not isinstance(obj, dict) or not obj.get("name"):
+            return None
+        args = obj.get("arguments", {})
+        if isinstance(args, str):
+            parsed_args = _parse_json_or_literal(args)
+            if isinstance(parsed_args, dict):
+                args = parsed_args
+        if not isinstance(args, dict):
+            return None
+        payload = json.dumps({"name": str(obj["name"]), "arguments": args}, ensure_ascii=False)
+        parts.append(f"<tool_call>\n{payload}\n</tool_call>")
+        last_end = m.end()
+    parts.append(text[last_end:])
+    return "".join(parts).strip()
+
+
+def _wrap_tool_response(content: str) -> str:
+    s = content.strip()
+    if not s:
+        return ""
+    if s.startswith("<tool_response>") and s.endswith("</tool_response>"):
+        return s
+    return f"<tool_response>\n{s}\n</tool_response>"
+
+
+def _build_tool_messages(raw_messages: list[dict], tools: list[dict], rng: random.Random) -> list[dict[str, str]] | None:
+    if not tools or not isinstance(raw_messages, list):
+        return None
+    tool_sys = format_tools_system_block(tools)
+    conv: list[dict[str, str]] = [{"role": "system", "content": tool_sys}]
+    for item in raw_messages:
+        if not isinstance(item, dict):
+            continue
+        raw_role = str(item.get("role") or item.get("from") or "").strip().lower()
+        content = _as_text(item.get("content") if "content" in item else item.get("value"))
+        if raw_role in ("system",):
+            continue
+        if raw_role in ("human", "user"):
+            if not content:
+                continue
+            if conv[-1]["role"] == "user":
+                conv[-1]["content"] = conv[-1]["content"] + "\n\n" + content
+            else:
+                conv.append({"role": "user", "content": content})
+        elif raw_role in ("tool", "observation", "function"):
+            wrapped = _wrap_tool_response(content)
+            if not wrapped:
+                continue
+            if conv[-1]["role"] == "user":
+                conv[-1]["content"] = conv[-1]["content"] + "\n" + wrapped
+            else:
+                conv.append({"role": "user", "content": wrapped})
+        elif raw_role in ("gpt", "assistant"):
+            raw_reasoning = _as_text(item.get("reasoning_content") if "reasoning_content" in item else item.get("reasoning"))
+            reasoning, answer = _split_think_and_answer(content) if content else ("", "")
+            if raw_reasoning and not reasoning:
+                reasoning = raw_reasoning
+            call_blocks: list[str] = []
+            raw_calls = item.get("tool_calls")
+            if isinstance(raw_calls, list) and raw_calls:
+                for tc in raw_calls:
+                    if not isinstance(tc, dict):
+                        return None
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                    name = fn.get("name")
+                    if not name:
+                        return None
+                    args = fn.get("arguments", {})
+                    if isinstance(args, str):
+                        parsed_args = _parse_json_or_literal(args) if args.strip() else {}
+                        if isinstance(parsed_args, dict):
+                            args = parsed_args
+                        else:
+                            return None
+                    if not isinstance(args, dict):
+                        return None
+                    payload = json.dumps({"name": str(name), "arguments": args}, ensure_ascii=False)
+                    call_blocks.append(f"<tool_call>\n{payload}\n</tool_call>")
+            fixed_answer = _canonicalize_tool_calls(answer) if answer else ""
+            if fixed_answer is None:
+                return None
+            if call_blocks:
+                calls_str = "\n".join(call_blocks)
+                fixed_answer = f"{fixed_answer}\n{calls_str}" if fixed_answer else calls_str
+            if not fixed_answer:
+                continue
+            if (
+                "<tool_call>" not in fixed_answer
+                and conv[-1]["role"] == "user"
+                and not conv[-1]["content"].startswith("<tool_response>")
+                and _is_trivial_chat_prompt(conv[-1]["content"])
+            ):
+                reasoning = ""
+            full_asst = f"<think>\n{reasoning}\n</think>\n\n{fixed_answer}" if reasoning else fixed_answer
+            if conv[-1]["role"] == "assistant":
+                continue
+            conv.append({"role": "assistant", "content": full_asst})
+    asst_indices = [i for i, m in enumerate(conv) if m["role"] == "assistant"]
+    if not asst_indices:
+        return None
+    pick_idx = rng.choice(asst_indices)
+    trimmed = conv[: pick_idx + 1]
+    if not any(m["role"] == "user" for m in trimmed):
+        return None
+    return trimmed
 
 
 def _extract_boxed_raw(text: str) -> str | None:
@@ -238,10 +458,20 @@ def _build_effort_reply(reasoning: str, final_body: str, effort: str) -> str:
     return f"<think>\n{reasoning}\n</think>\n\n{final_body}"
 
 
+def _sft_split_train_val(ds, reserve: int, *, take_val: bool):
+    n = len(ds)
+    k = min(max(1, int(reserve)), max(1, n // 10)) if n > 1 else 0
+    if k <= 0:
+        return ds if not take_val else (ds[:0] if isinstance(ds, list) else ds.select([]))
+    idx = range(n - k, n) if take_val else range(0, n - k)
+    return [ds[i] for i in idx] if isinstance(ds, list) else ds.select(idx)
+
+
 def _gsm8k_sft_stream(cfg: Config, seed_offset: int = 0):
     cache_dir = os.path.join(cfg.data_dir, "datasets")
     os.makedirs(cache_dir, exist_ok=True)
     base_ds = load_dataset("openai/gsm8k", name="main", split="train", cache_dir=cache_dir)
+    base_ds = _sft_split_train_val(base_ds, 128, take_val=False)
     epoch = 0
     while True:
         for ex in base_ds.shuffle(seed=cfg.seed + seed_offset + epoch):
@@ -256,7 +486,7 @@ def _math_sft_stream(cfg: Config, seed_offset: int = 0):
     cache_dir = os.path.join(cfg.data_dir, "datasets")
     os.makedirs(cache_dir, exist_ok=True)
     datasets = [
-        load_dataset("EleutherAI/hendrycks_math", name=name, split="train", cache_dir=cache_dir)
+        _sft_split_train_val(load_dataset("EleutherAI/hendrycks_math", name=name, split="train", cache_dir=cache_dir), 32, take_val=False)
         for name in _SFT_MATH_CONFIGS
     ]
     epoch = 0
@@ -337,7 +567,7 @@ def _arc_sft_stream(cfg: Config, seed_offset: int = 0):
     cache_dir = os.path.join(cfg.data_dir, "datasets")
     os.makedirs(cache_dir, exist_ok=True)
     datasets = [
-        load_dataset("allenai/ai2_arc", name=name, split="train", cache_dir=cache_dir)
+        _sft_split_train_val(load_dataset("allenai/ai2_arc", name=name, split="train", cache_dir=cache_dir), 64, take_val=False)
         for name in ("ARC-Challenge", "ARC-Easy")
     ]
     epoch = 0
@@ -448,11 +678,29 @@ def _procedural_chat_sft_stream(cfg: Config, seed_offset: int = 0):
     identities = [
         ("what is your name", "I'm Superintelligence 3."),
         ("What is your name?", "My name is Superintelligence 3."),
-        ("who are you", "I'm Superintelligence 3, a 349.1M-parameter reasoning model."),
-        ("what model are you", "Superintelligence 3 (349.1M parameters)."),
+        ("who are you", "I'm Superintelligence 3, a 471.9M-parameter reasoning model."),
+        ("what model are you", "Superintelligence 3 (471.9M parameters)."),
+    ]
+    one_word_facts = [
+        ("Reply with one word only: What is the capital of France?", "Paris"),
+        ("Answer in a single word: Is 17 a prime number (Yes or No)?", "Yes"),
+        ("One word only: What planet is known as the Red Planet?", "Mars"),
+        ("Respond with one word: What is the chemical symbol for gold?", "Au"),
+        ("Choose one word only (hot or cold): What is ice?", "cold"),
+    ]
+    json_actions = [
+        ("search", "quantum error correction"),
+        ("calculate", "17 + 24"),
+        ("open_file", "config.py"),
+        ("summarize", "quarterly report"),
+        ("fetch_status", "cluster-node-3"),
     ]
     while True:
-        kind = rng.choices(["greet", "identity", "power_chain", "percent", "rate", "linear"], weights=[0.06, 0.04, 0.30, 0.22, 0.19, 0.19], k=1)[0]
+        kind = rng.choices(
+            ["greet", "identity", "direct_constraint", "json_mode", "carry_arith", "power_chain", "percent", "rate", "linear"],
+            weights=[0.05, 0.04, 0.08, 0.08, 0.14, 0.22, 0.15, 0.12, 0.12],
+            k=1,
+        )[0]
         if kind == "greet":
             q, a = rng.choice(greetings)
             yield [{"role": "user", "content": q}, {"role": "assistant", "content": a}], "", ""
@@ -463,6 +711,29 @@ def _procedural_chat_sft_stream(cfg: Config, seed_offset: int = 0):
                 yield [{"role": "user", "content": gq}, {"role": "assistant", "content": ga}, {"role": "user", "content": q}, {"role": "assistant", "content": a}], "", ""
             else:
                 yield [{"role": "user", "content": q}, {"role": "assistant", "content": a}], "", ""
+        elif kind == "direct_constraint":
+            q, a = rng.choice(one_word_facts)
+            yield [{"role": "user", "content": q}, {"role": "assistant", "content": a}], "", ""
+        elif kind == "json_mode":
+            act, tgt = rng.choice(json_actions)
+            pri = rng.randint(1, 5)
+            payload = json.dumps({"action": act, "target": tgt, "priority": pri}, ensure_ascii=False)
+            q = f"Return valid JSON only with keys \"action\", \"target\", and \"priority\" for action '{act}' on '{tgt}' with priority {pri}. Do not include markdown fences or extra text."
+            r = f"Constructing exact JSON object with action='{act}', target='{tgt}', and priority={pri}."
+            yield [{"role": "user", "content": q}, {"role": "assistant", "content": f"<think>\n{r}\n</think>\n\n{payload}"}], "", ""
+        elif kind == "carry_arith":
+            a = rng.randint(14, 489)
+            b = rng.randint(17, 489)
+            if rng.random() < 0.6:
+                val = a + b
+                q = rng.choice([f"What is {a} + {b}?", f"Compute {a} + {b}. Reply with the number only."])
+                r = f"Add {a} and {b}: ({a // 10 * 10} + {b // 10 * 10}) + ({a % 10} + {b % 10}) = {(a // 10 + b // 10) * 10} + {a % 10 + b % 10} = {val}."
+            else:
+                hi, lo = max(a, b) + rng.randint(5, 60), min(a, b)
+                val = hi - lo
+                q = rng.choice([f"What is {hi} - {lo}?", f"Compute {hi} - {lo}. Reply with the number only."])
+                r = f"Subtract {lo} from {hi}: {hi} - {lo} = {val}."
+            yield [{"role": "user", "content": q}, {"role": "assistant", "content": f"<think>\n{r}\n</think>\n\n{val}"}], "", ""
         elif kind == "power_chain":
             n = rng.randint(2, 20)
             exp = rng.choice([2, 2, 3])
@@ -609,18 +880,228 @@ def _sciq_sft_stream(cfg: Config, seed_offset: int = 0):
         epoch += 1
 
 
+def _hermes_reasoning_tool_sft_stream(cfg: Config, seed_offset: int = 0):
+    rng = random.Random(cfg.seed + seed_offset + 701)
+    epoch = 0
+    while True:
+        yielded = False
+        for ex in stream_source(_SFT_HERMES_REASONING_TOOL_SOURCE, seed=cfg.seed + seed_offset + epoch, buffer_size=256, data_dir=cfg.data_dir):
+            tools = _extract_tools_list(ex.get("tools"))
+            msgs = _build_tool_messages(ex.get("conversations"), tools, rng)
+            if msgs is None:
+                continue
+            yielded = True
+            yield msgs, "", ""
+        if not yielded:
+            return
+        epoch += 1
+
+
+def _smoltalk2_tool_sft_stream(source: Source, cfg: Config, seed_offset: int = 0):
+    rng = random.Random(cfg.seed + seed_offset + 733)
+    epoch = 0
+    while True:
+        yielded = False
+        for ex in stream_source(source, seed=cfg.seed + seed_offset + epoch, buffer_size=256, data_dir=cfg.data_dir):
+            kwargs = ex.get("chat_template_kwargs")
+            if isinstance(kwargs, str):
+                kwargs = _parse_json_or_literal(kwargs)
+            if not isinstance(kwargs, dict):
+                continue
+            tools = _extract_tools_list(kwargs.get("xml_tools"))
+            msgs = _build_tool_messages(ex.get("messages"), tools, rng)
+            if msgs is None:
+                continue
+            yielded = True
+            yield msgs, "", ""
+        if not yielded:
+            return
+        epoch += 1
+
+
+def _apigen_tool_sft_stream(cfg: Config, seed_offset: int = 0):
+    skip_n = max(64, int(getattr(cfg, "grpo_eval_samples", 64))) * 2
+    epoch = 0
+    while True:
+        yielded = False
+        for ex in stream_source(_SFT_APIGEN_TOOL_SOURCE, seed=cfg.seed + seed_offset + epoch, buffer_size=256, data_dir=cfg.data_dir):
+            ex_id = ex.get("id")
+            if isinstance(ex_id, int) and ex_id < skip_n:
+                continue
+            query = (ex.get("query") or "").strip()
+            tools = _extract_tools_list(ex.get("tools"))
+            answers = _parse_json_or_literal(ex.get("answers"))
+            if not query or not tools or not isinstance(answers, list) or not answers:
+                continue
+            call_blocks = []
+            valid = True
+            for call in answers:
+                if not isinstance(call, dict) or not call.get("name"):
+                    valid = False
+                    break
+                args = call.get("arguments", {})
+                if not isinstance(args, dict):
+                    valid = False
+                    break
+                call_blocks.append("<tool_call>\n" + json.dumps({"name": str(call["name"]), "arguments": args}, ensure_ascii=False) + "\n</tool_call>")
+            if not valid or not call_blocks:
+                continue
+            msgs = [
+                {"role": "system", "content": format_tools_system_block(tools)},
+                {"role": "user", "content": query},
+                {"role": "assistant", "content": "\n".join(call_blocks)},
+            ]
+            yielded = True
+            yield msgs, "", ""
+        if not yielded:
+            return
+        epoch += 1
+
+
+def _procedural_tool_sft_stream(cfg: Config, seed_offset: int = 0):
+    rng = random.Random(cfg.seed + seed_offset + 811)
+    tool_bank = [
+        {"type": "function", "function": {"name": "get_weather", "description": "Get the current weather for a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city"]}}},
+        {"type": "function", "function": {"name": "convert_currency", "description": "Convert an amount between two currencies.", "parameters": {"type": "object", "properties": {"amount": {"type": "number"}, "from_currency": {"type": "string"}, "to_currency": {"type": "string"}}, "required": ["amount", "from_currency", "to_currency"]}}},
+        {"type": "function", "function": {"name": "search_docs", "description": "Search internal documentation by query.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]}}},
+        {"type": "function", "function": {"name": "get_stock_price", "description": "Fetch the latest stock quote for a ticker symbol.", "parameters": {"type": "object", "properties": {"ticker": {"type": "string"}}, "required": ["ticker"]}}},
+    ]
+    cities = ["Paris", "Tokyo", "London", "Warsaw", "New York", "Berlin", "Seoul", "Toronto"]
+    tickers = [("AAPL", "Apple", 214.5), ("NVDA", "NVIDIA", 138.2), ("MSFT", "Microsoft", 442.8), ("GOOGL", "Alphabet", 189.4)]
+    no_tool_qa = [
+        ("hi", "Hi! How can I help you today?"),
+        ("What is your name?", "I'm Superintelligence 3, a 471.9M-parameter reasoning language model."),
+        ("What is the capital of France?", "The capital of France is Paris."),
+        ("Explain what a binary search tree is in one sentence.", "A binary search tree is a tree data structure where each node's left subtree holds smaller keys and its right subtree holds larger keys."),
+    ]
+    while True:
+        sys_block = format_tools_system_block(tool_bank)
+        roll = rng.random()
+        if roll < 0.45:
+            if rng.random() < 0.5:
+                q, a = rng.choice(no_tool_qa)
+                yield [{"role": "system", "content": sys_block}, {"role": "user", "content": q}, {"role": "assistant", "content": a}], "", ""
+            else:
+                n = rng.randint(3, 19)
+                val = n * n
+                yield [
+                    {"role": "system", "content": sys_block},
+                    {"role": "user", "content": f"What is {n} squared?"},
+                    {"role": "assistant", "content": f"<think>\nNone of the provided tools are needed for basic arithmetic. {n} squared is {n} * {n} = {val}.\n</think>\n\n{val}"},
+                ], "", ""
+        elif roll < 0.70:
+            city = rng.choice(cities)
+            unit = rng.choice(["celsius", "fahrenheit"])
+            temp = rng.randint(5, 30) if unit == "celsius" else rng.randint(40, 86)
+            cond = rng.choice(["sunny", "cloudy", "rainy", "clear"])
+            call_json = json.dumps({"name": "get_weather", "arguments": {"city": city, "unit": unit}}, ensure_ascii=False)
+            resp_json = json.dumps({"city": city, "temperature": temp, "unit": unit, "condition": cond}, ensure_ascii=False)
+            call_turn = f"<think>\nThe user wants the current weather in {city} in {unit}. I should call get_weather.\n</think>\n\n<tool_call>\n{call_json}\n</tool_call>"
+            if rng.random() < 0.45:
+                yield [
+                    {"role": "system", "content": sys_block},
+                    {"role": "user", "content": f"What's the weather in {city} in {unit}?"},
+                    {"role": "assistant", "content": call_turn},
+                ], "", ""
+            else:
+                yield [
+                    {"role": "system", "content": sys_block},
+                    {"role": "user", "content": f"What's the weather in {city} in {unit}?"},
+                    {"role": "assistant", "content": call_turn},
+                    {"role": "user", "content": f"<tool_response>\n{resp_json}\n</tool_response>"},
+                    {"role": "assistant", "content": f"<think>\nThe tool returned {temp} degrees {unit} and {cond} for {city}.\n</think>\n\nIt is currently {temp} degrees {unit} and {cond} in {city}."},
+                ], "", ""
+        elif roll < 0.85:
+            c1, c2 = rng.sample(cities, 2)
+            t1, t2 = rng.randint(8, 28), rng.randint(8, 28)
+            call1 = json.dumps({"name": "get_weather", "arguments": {"city": c1, "unit": "celsius"}}, ensure_ascii=False)
+            call2 = json.dumps({"name": "get_weather", "arguments": {"city": c2, "unit": "celsius"}}, ensure_ascii=False)
+            r1 = json.dumps({"city": c1, "temperature": t1, "unit": "celsius"}, ensure_ascii=False)
+            r2 = json.dumps({"city": c2, "temperature": t2, "unit": "celsius"}, ensure_ascii=False)
+            par_turn = f"<think>\nI need weather data for both {c1} and {c2}, so I can call get_weather twice in parallel.\n</think>\n\n<tool_call>\n{call1}\n</tool_call>\n<tool_call>\n{call2}\n</tool_call>"
+            warmer = c1 if t1 >= t2 else c2
+            if rng.random() < 0.5:
+                yield [
+                    {"role": "system", "content": sys_block},
+                    {"role": "user", "content": f"Compare the current temperatures in {c1} and {c2} in celsius."},
+                    {"role": "assistant", "content": par_turn},
+                ], "", ""
+            else:
+                yield [
+                    {"role": "system", "content": sys_block},
+                    {"role": "user", "content": f"Compare the current temperatures in {c1} and {c2} in celsius."},
+                    {"role": "assistant", "content": par_turn},
+                    {"role": "user", "content": f"<tool_response>\n{r1}\n</tool_response>\n<tool_response>\n{r2}\n</tool_response>"},
+                    {"role": "assistant", "content": f"<think>\n{c1} is {t1}C and {c2} is {t2}C, so {warmer} is warmer (or tied).\n</think>\n\n{c1} is currently {t1}C and {c2} is {t2}C."},
+                ], "", ""
+        else:
+            sym, comp, price = rng.choice(tickers)
+            call_json = json.dumps({"name": "get_stock_price", "arguments": {"ticker": sym}}, ensure_ascii=False)
+            call_turn = f"<think>\nI should call get_stock_price with ticker {sym}.\n</think>\n\n<tool_call>\n{call_json}\n</tool_call>"
+            if rng.random() < 0.35:
+                err_json = json.dumps({"error": f"Ticker {sym} temporarily unavailable"}, ensure_ascii=False)
+                yield [
+                    {"role": "system", "content": sys_block},
+                    {"role": "user", "content": f"Check the latest stock price for {comp} ({sym})."},
+                    {"role": "assistant", "content": call_turn},
+                    {"role": "user", "content": f"<tool_response>\n{err_json}\n</tool_response>"},
+                    {"role": "assistant", "content": f"<think>\nThe tool returned an error, so I should inform the user instead of guessing a price.\n</think>\n\nI couldn't retrieve the current stock price for {comp} ({sym}) because the quote service reported that the ticker is temporarily unavailable."},
+                ], "", ""
+            elif rng.random() < 0.5:
+                yield [
+                    {"role": "system", "content": sys_block},
+                    {"role": "user", "content": f"Check the latest stock price for {comp} ({sym})."},
+                    {"role": "assistant", "content": call_turn},
+                ], "", ""
+            else:
+                resp_json = json.dumps({"ticker": sym, "price_usd": price}, ensure_ascii=False)
+                yield [
+                    {"role": "system", "content": sys_block},
+                    {"role": "user", "content": f"Check the latest stock price for {comp} ({sym})."},
+                    {"role": "assistant", "content": call_turn},
+                    {"role": "user", "content": f"<tool_response>\n{resp_json}\n</tool_response>"},
+                    {"role": "assistant", "content": f"<think>\nThe quote for {sym} is ${price}.\n</think>\n\nThe latest stock price for {comp} ({sym}) is ${price}."},
+                ], "", ""
+
+
+def _tool_sft_stream(cfg: Config, seed_offset: int = 0):
+    subsources = [
+        ("hermes_reasoning_tool", 0.35, lambda: _hermes_reasoning_tool_sft_stream(cfg, seed_offset)),
+        ("smoltalk2_smolagents", 0.20, lambda: _smoltalk2_tool_sft_stream(_SFT_SMOLTALK2_SMOLAGENTS_SOURCE, cfg, seed_offset + 41)),
+        ("smoltalk2_hermes", 0.20, lambda: _smoltalk2_tool_sft_stream(_SFT_SMOLTALK2_HERMES_TOOL_SOURCE, cfg, seed_offset + 83)),
+        ("apigen", 0.15, lambda: _apigen_tool_sft_stream(cfg, seed_offset + 131)),
+        ("procedural_tool", 0.10, lambda: _procedural_tool_sft_stream(cfg, seed_offset + 193)),
+    ]
+    rng = random.Random(cfg.seed + seed_offset + 613)
+    iters: list = [None] * len(subsources)
+    alive = list(range(len(subsources)))
+    while alive:
+        weights = [subsources[i][1] for i in alive]
+        idx = rng.choices(alive, weights=weights, k=1)[0]
+        try:
+            if iters[idx] is None:
+                iters[idx] = iter(subsources[idx][2]())
+            yield next(iters[idx])
+        except StopIteration:
+            alive.remove(idx)
+        except Exception as exc:
+            print(f"[sft] tool subsource dropped: {subsources[idx][0]} ({type(exc).__name__}: {exc})")
+            alive.remove(idx)
+
+
 def _sft_example_stream(cfg: Config, seed_offset: int = 0):
     sources = [
-        ("openmath2", getattr(cfg, "sft_openmath2_weight", 0.20), lambda: _openmath2_sft_stream(cfg, seed_offset)),
-        ("metamath", getattr(cfg, "sft_metamath_weight", 0.12), lambda: _metamath_sft_stream(cfg, seed_offset)),
-        ("gsm8k", getattr(cfg, "sft_gsm8k_weight", 0.10), lambda: _gsm8k_sft_stream(cfg, seed_offset)),
-        ("math", getattr(cfg, "sft_math_weight", 0.12), lambda: _math_sft_stream(cfg, seed_offset)),
-        ("openmath", getattr(cfg, "sft_openmath_weight", 0.12), lambda: _openmath_sft_stream(cfg, seed_offset)),
-        ("opencode", getattr(cfg, "sft_opencode_weight", 0.10), lambda: _opencode_sft_stream(cfg, seed_offset)),
-        ("science", getattr(cfg, "sft_science_weight", 0.05), lambda: _science_sft_stream(cfg, seed_offset)),
-        ("sciq", getattr(cfg, "sft_sciq_weight", 0.04), lambda: _sciq_sft_stream(cfg, seed_offset)),
+        ("openmath2", getattr(cfg, "sft_openmath2_weight", 0.11), lambda: _openmath2_sft_stream(cfg, seed_offset)),
+        ("metamath", getattr(cfg, "sft_metamath_weight", 0.09), lambda: _metamath_sft_stream(cfg, seed_offset)),
+        ("gsm8k", getattr(cfg, "sft_gsm8k_weight", 0.07), lambda: _gsm8k_sft_stream(cfg, seed_offset)),
+        ("math", getattr(cfg, "sft_math_weight", 0.11), lambda: _math_sft_stream(cfg, seed_offset)),
+        ("openmath", getattr(cfg, "sft_openmath_weight", 0.14), lambda: _openmath_sft_stream(cfg, seed_offset)),
+        ("opencode", getattr(cfg, "sft_opencode_weight", 0.12), lambda: _opencode_sft_stream(cfg, seed_offset)),
+        ("science", getattr(cfg, "sft_science_weight", 0.06), lambda: _science_sft_stream(cfg, seed_offset)),
+        ("sciq", getattr(cfg, "sft_sciq_weight", 0.03), lambda: _sciq_sft_stream(cfg, seed_offset)),
         ("arc", getattr(cfg, "sft_arc_weight", 0.01), lambda: _arc_sft_stream(cfg, seed_offset)),
-        ("chat", getattr(cfg, "sft_chat_weight", 0.14), lambda: _chat_sft_stream(cfg, seed_offset)),
+        ("chat", getattr(cfg, "sft_chat_weight", 0.18), lambda: _chat_sft_stream(cfg, seed_offset)),
+        ("tool", getattr(cfg, "sft_tool_weight", 0.08), lambda: _tool_sft_stream(cfg, seed_offset)),
     ]
     sources = [s for s in sources if s[1] > 0]
     rng = random.Random(cfg.seed + seed_offset)
@@ -690,6 +1171,10 @@ def format_sft_messages(messages: list[dict[str, str]], tok, max_seq_len: int, e
             last_asst = idx
     if last_asst < 0:
         return [], []
+    last_real_user = -1
+    for idx, msg in enumerate(body[: last_asst + 1]):
+        if msg["role"] == "user" and not msg["content"].strip().startswith("<tool_response>"):
+            last_real_user = idx
     conv: list[dict[str, str]] = [{"role": "system", "content": sys_content}]
     for idx, msg in enumerate(body[: last_asst + 1]):
         role = msg["role"]
@@ -697,7 +1182,10 @@ def format_sft_messages(messages: list[dict[str, str]], tok, max_seq_len: int, e
         if role == "assistant":
             reasoning, answer = _split_think_and_answer(content)
             if idx < last_asst:
-                content = answer
+                if idx > last_real_user and reasoning:
+                    content = f"<think>\n{reasoning}\n</think>\n\n{answer}"
+                else:
+                    content = answer
             else:
                 content = _build_effort_reply(reasoning, answer, effort if reasoning else "none")
         conv.append({"role": role, "content": content})
@@ -706,7 +1194,8 @@ def format_sft_messages(messages: list[dict[str, str]], tok, max_seq_len: int, e
     start_ids = tok(start_text, add_special_tokens=False).input_ids
     full_ids = tok(full_text, add_special_tokens=False).input_ids
     if len(start_ids) >= len(full_ids) or full_ids[: len(start_ids)] != start_ids:
-        target_ids = tok(conv[-1]["content"] + "<|end|>", add_special_tokens=False).input_ids
+        end_tok = getattr(tok, "eos_token", None) or "<|im_end|>"
+        target_ids = tok(conv[-1]["content"] + end_tok, add_special_tokens=False).input_ids
         full_ids = start_ids + target_ids
     full_ids = full_ids[:max_seq_len]
     labels = ([-100] * len(start_ids) + full_ids[len(start_ids) :])[: len(full_ids)]
@@ -740,6 +1229,7 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
         raise ValueError("Tokenizer must define pad_token_id or eos_token_id")
     rng = random.Random(cfg.seed + seed_offset + 991)
     none_prob = float(getattr(cfg, "sft_none_fraction", 0.10))
+    sft_seq_len = min(int(cfg.max_seq_len), int(getattr(cfg, "sft_max_seq_len", cfg.max_seq_len)))
     sort_pool_size = max(cfg.micro_batch_size, cfg.micro_batch_size * 16)
     pool: list[tuple[list[int], list[int]]] = []
     recent_math: list[tuple[str, str]] = []
@@ -766,13 +1256,13 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
                 effort = _classify_messages_effort(trimmed, tok, cfg)
                 if effort is not None:
                     sys_effort = _sample_adaptive_effort(rng) if effort == "none" else effort
-                    ids, labels = format_sft_messages(trimmed, tok, cfg.max_seq_len, effort=sys_effort)
-                    if len(ids) < cfg.max_seq_len:
+                    ids, labels = format_sft_messages(trimmed, tok, sft_seq_len, effort=sys_effort)
+                    if len(ids) < sft_seq_len:
                         break
                 trimmed.pop()
                 while trimmed and trimmed[-1]["role"] != "assistant":
                     trimmed.pop()
-            if not trimmed or len(ids) < 2 or len(ids) >= cfg.max_seq_len or not any(label != -100 for label in labels[1:]):
+            if not trimmed or len(ids) < 2 or len(ids) >= sft_seq_len or not any(label != -100 for label in labels[1:]):
                 continue
         else:
             if len(question) < 280 and final_body:
@@ -800,10 +1290,10 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
                     {"role": "user", "content": question},
                     {"role": "assistant", "content": reply},
                 ]
-                ids, labels = format_sft_messages(stitched, tok, cfg.max_seq_len, effort=sys_effort)
+                ids, labels = format_sft_messages(stitched, tok, sft_seq_len, effort=sys_effort)
             else:
-                ids, labels = format_sft_example(question, reply, tok, cfg.max_seq_len, effort=sys_effort)
-            if len(ids) < 2 or len(ids) >= cfg.max_seq_len or not any(label != -100 for label in labels[1:]):
+                ids, labels = format_sft_example(question, reply, tok, sft_seq_len, effort=sys_effort)
+            if len(ids) < 2 or len(ids) >= sft_seq_len or not any(label != -100 for label in labels[1:]):
                 continue
         pool.append((ids, labels))
         if len(pool) >= sort_pool_size:
@@ -811,13 +1301,13 @@ def _sft_batches(cfg: Config, tok, seed_offset: int = 0):
             batches = [pool[i : i + cfg.micro_batch_size] for i in range(0, len(pool), cfg.micro_batch_size)]
             rng.shuffle(batches)
             for batch in batches:
-                yield _pack_sft_batch([p[0] for p in batch], [p[1] for p in batch], pad_id, cfg.max_seq_len)
+                yield _pack_sft_batch([p[0] for p in batch], [p[1] for p in batch], pad_id, sft_seq_len)
             pool = []
     if pool:
         pool.sort(key=lambda pair: len(pair[0]))
         for i in range(0, len(pool), cfg.micro_batch_size):
             batch = pool[i : i + cfg.micro_batch_size]
-            yield _pack_sft_batch([p[0] for p in batch], [p[1] for p in batch], pad_id, cfg.max_seq_len)
+            yield _pack_sft_batch([p[0] for p in batch], [p[1] for p in batch], pad_id, sft_seq_len)
 
 
 @torch.no_grad()
@@ -828,7 +1318,8 @@ def evaluate_sft(model: Model, cfg: Config, tok, device: torch.device) -> tuple[
     try:
         cache_dir = os.path.join(cfg.data_dir, "datasets")
         os.makedirs(cache_dir, exist_ok=True)
-        ds = load_dataset("openai/gsm8k", name="main", split="test", cache_dir=cache_dir)
+        ds = load_dataset("openai/gsm8k", name="main", split="train", cache_dir=cache_dir)
+        ds = _sft_split_train_val(ds, 128, take_val=True)
     except Exception as exc:
         print(f"[sft] eval skipped: {type(exc).__name__}: {exc}")
         return float("nan"), float("nan")
@@ -911,12 +1402,17 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
     torch.manual_seed(cfg.seed)
-    sft_cfg = Config(**{**vars(cfg), "use_mtp": False})
+    ckpt = torch.load(checkpoint, map_location=device, weights_only=False) if (checkpoint and os.path.exists(checkpoint)) else None
+    sft_overrides = {"use_mtp": False}
+    if isinstance(ckpt, dict) and isinstance(ckpt.get("config"), dict):
+        for k in ("max_seq_len", "rope_theta", "rope_scaling_factor", "rope_original_max_len", "rope_yarn_beta_fast", "rope_yarn_beta_slow"):
+            if hasattr(cfg, k) and ckpt["config"].get(k) is not None:
+                sft_overrides[k] = ckpt["config"][k]
+    sft_cfg = Config(**{**vars(cfg), **sft_overrides})
     raw_model = Model(sft_cfg).to(device)
     optimizer = build_adamw(raw_model, lr=cfg.sft_lr, weight_decay=0.0)
     start_step, tokens_seen = 0, 0
-    if checkpoint and os.path.exists(checkpoint):
-        ckpt = torch.load(checkpoint, map_location=device, weights_only=False)
+    if ckpt is not None:
         if isinstance(ckpt, dict) and "model" in ckpt:
             clean = {k: v for k, v in _strip_compile_prefix(ckpt["model"]).items() if not k.startswith("mtp.")}
             raw_model.load_state_dict(clean)
@@ -938,6 +1434,7 @@ def train_sft(cfg: Config, tok, device: torch.device | None = None, checkpoint: 
             load_model_checkpoint(checkpoint, raw_model, device)
     if is_ddp:
         torch.manual_seed(cfg.seed + rank)
+    cfg = sft_cfg
     start_tokens = tokens_seen
     total_steps = max(1, cfg.sft_steps)
     grad_accum = max(1, cfg.grad_accum_steps // world) if is_ddp else cfg.grad_accum_steps

@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 if TYPE_CHECKING:
     from config import Config
@@ -78,9 +79,10 @@ class RoPE(nn.Module):
         self._needs_init = False
         self._build_cache(None)
 
-    def _build_cache(self, device: torch.device | None) -> None:
+    def _build_cache(self, device: torch.device | None, seq_len: int | None = None) -> None:
+        cache_len = max(self.max_seq_len, int(seq_len or self.max_seq_len))
         inv_freq = 1.0 / (self.theta ** (torch.arange(0, self.dim, 2, dtype=torch.float32, device=device) / self.dim))
-        positions = torch.arange(self.max_seq_len, dtype=torch.float32, device=inv_freq.device)
+        positions = torch.arange(cache_len, dtype=torch.float32, device=inv_freq.device)
         freqs = torch.outer(positions, inv_freq)
         emb = torch.cat((freqs, freqs), dim=-1)
         self.register_buffer("cos", emb.cos(), persistent=False)
@@ -91,6 +93,9 @@ class RoPE(nn.Module):
         if self._needs_init and x.device.type != "meta":
             self._build_cache(x.device)
         if pos_ids is not None:
+            end = int(pos_ids.max().item()) + 1 if pos_ids.numel() > 0 else 1
+            if end > self.cos.shape[0]:
+                self._build_cache(x.device, seq_len=end)
             cos = self.cos[pos_ids].to(dtype=x.dtype)
             sin = self.sin[pos_ids].to(dtype=x.dtype)
             if cos.ndim == 2:
@@ -102,7 +107,7 @@ class RoPE(nn.Module):
         else:
             T = x.shape[-2]
             if pos_offset + T > self.cos.shape[0]:
-                raise ValueError(f"position range [{pos_offset}, {pos_offset + T}) exceeds max_seq_len {self.cos.shape[0]}")
+                self._build_cache(x.device, seq_len=pos_offset + T)
             cos = self.cos[pos_offset : pos_offset + T].to(dtype=x.dtype).unsqueeze(0).unsqueeze(0)
             sin = self.sin[pos_offset : pos_offset + T].to(dtype=x.dtype).unsqueeze(0).unsqueeze(0)
         half = x.shape[-1] // 2
@@ -356,11 +361,12 @@ class Model(nn.Module):
         self.layers = nn.ModuleList([
             Block(
                 cfg,
-                local=local_pattern and (i + 1) % cfg.global_attention_every != 0,
+                local=local_pattern and ((i + 1) % cfg.global_attention_every != 0) and (i != cfg.n_layers - 1),
                 layer_idx=i,
             )
             for i in range(cfg.n_layers)
         ])
+        self.grad_checkpointing = bool(getattr(cfg, "grad_checkpointing", False))
         self.attn_res_blocks = max(0, int(getattr(cfg, "attn_res_blocks", 0)))
         self.final_attn_res = BlockAttnRes(cfg.d_model) if self.attn_res_blocks > 0 else None
         self.norm = RMSNorm(cfg.d_model)
@@ -399,6 +405,7 @@ class Model(nn.Module):
         eos_token_id: int | None = None,
         block_masks: tuple | None = None,
         return_mtp: bool = False,
+        return_hidden: bool = False,
     ) -> torch.Tensor | tuple:
         past_len = past_key_values[0][0].shape[2] if past_key_values else 0
         if pos_offset is None:
@@ -451,6 +458,7 @@ class Model(nn.Module):
                     pos[None, :] >= pos[:, None] - (self.cfg.sliding_window - 1)
                 )
 
+        use_ckpt = self.grad_checkpointing and self.training and not use_cache and past_key_values is None
         v0 = None
         present_key_values = [] if use_cache else None
         if self.attn_res_blocks > 0:
@@ -463,48 +471,74 @@ class Model(nn.Module):
                 rope = self.rope_local if layer.local else self.rope_global
                 layer_past = past_key_values[i] if past_key_values is not None else None
                 layer_bm = local_bm if layer.local else global_bm
-                partial, v0, present_kv = layer(
-                    partial,
-                    rope,
-                    pos_offset=pos_offset,
-                    pos_ids=pos_ids,
-                    global_mask=global_mask,
-                    local_mask=local_mask,
-                    key_padding_mask=key_padding_mask,
-                    block_mask=layer_bm,
-                    v0=v0,
-                    past_kv=layer_past,
-                    use_cache=use_cache,
-                    blocks=blocks,
-                    block_inv_rms=block_inv_rms,
-                )
+                if use_ckpt:
+                    if partial is None:
+                        def _run_first(v0_in, *blk_t, lyr=layer, rp=rope, gm=global_mask, lm=local_mask, kpm=key_padding_mask, bm=layer_bm):
+                            po, vo, _ = lyr(None, rp, pos_offset=pos_offset, pos_ids=pos_ids, global_mask=gm, local_mask=lm, key_padding_mask=kpm, block_mask=bm, v0=v0_in, past_kv=None, use_cache=False, blocks=list(blk_t), block_inv_rms=None)
+                            return po, vo
+                        partial, v0 = grad_checkpoint(_run_first, v0, *blocks, use_reentrant=False)
+                    else:
+                        def _run_next(p_in, v0_in, *blk_t, lyr=layer, rp=rope, gm=global_mask, lm=local_mask, kpm=key_padding_mask, bm=layer_bm):
+                            po, vo, _ = lyr(p_in, rp, pos_offset=pos_offset, pos_ids=pos_ids, global_mask=gm, local_mask=lm, key_padding_mask=kpm, block_mask=bm, v0=v0_in, past_kv=None, use_cache=False, blocks=list(blk_t), block_inv_rms=None)
+                            return po, vo
+                        partial, v0 = grad_checkpoint(_run_next, partial, v0, *blocks, use_reentrant=False)
+                    present_kv = None
+                else:
+                    partial, v0, present_kv = layer(
+                        partial,
+                        rope,
+                        pos_offset=pos_offset,
+                        pos_ids=pos_ids,
+                        global_mask=global_mask,
+                        local_mask=local_mask,
+                        key_padding_mask=key_padding_mask,
+                        block_mask=layer_bm,
+                        v0=v0,
+                        past_kv=layer_past,
+                        use_cache=use_cache,
+                        blocks=blocks,
+                        block_inv_rms=block_inv_rms,
+                    )
                 if use_cache:
                     present_key_values.append(present_kv)
                 if (i + 1) % block_size == 0 and (i + 1) < self.cfg.n_layers:
                     blocks.append(partial)
                     block_inv_rms.append(torch.rsqrt((partial * partial).mean(dim=-1, dtype=torch.float32) + ar_eps))
                     partial = None
-            x = self.final_attn_res(blocks, partial, block_inv_rms=block_inv_rms)
+            x = self.final_attn_res(blocks, partial, block_inv_rms=None if use_ckpt else block_inv_rms)
         else:
             for i, layer in enumerate(self.layers):
                 rope = self.rope_local if layer.local else self.rope_global
                 layer_past = past_key_values[i] if past_key_values is not None else None
                 layer_bm = local_bm if layer.local else global_bm
-                x, v0, present_kv = layer(
-                    x,
-                    rope,
-                    pos_offset=pos_offset,
-                    pos_ids=pos_ids,
-                    global_mask=global_mask,
-                    local_mask=local_mask,
-                    key_padding_mask=key_padding_mask,
-                    block_mask=layer_bm,
-                    v0=v0,
-                    past_kv=layer_past,
-                    use_cache=use_cache,
-                )
+                if use_ckpt:
+                    def _run_std(x_in, v0_in, lyr=layer, rp=rope, gm=global_mask, lm=local_mask, kpm=key_padding_mask, bm=layer_bm):
+                        xo, vo, _ = lyr(x_in, rp, pos_offset=pos_offset, pos_ids=pos_ids, global_mask=gm, local_mask=lm, key_padding_mask=kpm, block_mask=bm, v0=v0_in, past_kv=None, use_cache=False)
+                        return xo, vo
+                    x, v0 = grad_checkpoint(_run_std, x, v0, use_reentrant=False)
+                    present_kv = None
+                else:
+                    x, v0, present_kv = layer(
+                        x,
+                        rope,
+                        pos_offset=pos_offset,
+                        pos_ids=pos_ids,
+                        global_mask=global_mask,
+                        local_mask=local_mask,
+                        key_padding_mask=key_padding_mask,
+                        block_mask=layer_bm,
+                        v0=v0,
+                        past_kv=layer_past,
+                        use_cache=use_cache,
+                    )
                 if use_cache:
                     present_key_values.append(present_kv)
+
+        if return_hidden:
+            if return_mtp and self.mtp is not None and T > 1:
+                mtp_hidden = self.mtp(x[:, :-1, :], emb[:, 1:, :])
+                return x, mtp_hidden
+            return x
 
         logits = self._project_logits(x)
         if return_mtp and self.mtp is not None and T > 1:

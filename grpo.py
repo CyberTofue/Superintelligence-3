@@ -1,3 +1,4 @@
+import json
 import os
 import random
 import re
@@ -10,7 +11,7 @@ from checkpoints import build_payload, read_status, save_payload, save_status, s
 from config import Config
 from data import Source, stream_source
 from model import Model
-from sft import effort_system_prompt
+from sft import _extract_tools_list, _parse_json_or_literal, effort_system_prompt, format_tools_system_block
 from train import _dist_info, _lr_multiplier, _strip_compile_prefix, build_adamw, evaluate as evaluate_lm, load_model_checkpoint
 
 MATH_CONFIGS = (
@@ -23,6 +24,7 @@ MATH_CONFIGS = (
     "precalculus",
 )
 _OPENMATH_SOURCE = Source("openmath_cot", "nvidia/OpenMathReasoning", None, "cot", ("problem", "expected_answer"))
+_APIGEN_TOOL_SOURCE = Source("apigen_tool_grpo", "argilla/apigen-function-calling", None, "train", ("query", "tools", "answers"))
 
 
 def _extract_boxed(text: str) -> str | None:
@@ -104,6 +106,64 @@ def _has_think_format(text: str) -> bool:
     return open_idx != -1 and close_idx > open_idx and boxed_idx > close_idx
 
 
+def _canonicalize_json_value(val):
+    if isinstance(val, bool) or val is None:
+        return val
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return int(f) if f.is_integer() else round(f, 10)
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, list):
+        return [_canonicalize_json_value(x) for x in val]
+    if isinstance(val, dict):
+        return {str(k): _canonicalize_json_value(v) for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))}
+    return str(val)
+
+
+def _canonical_tool_calls_list(calls: list) -> list[tuple[str, str]] | None:
+    if not isinstance(calls, list) or not calls:
+        return None
+    out: list[tuple[str, str]] = []
+    for item in calls:
+        if not isinstance(item, dict) or not item.get("name"):
+            return None
+        args = item.get("arguments", {})
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except Exception:
+                return None
+        if not isinstance(args, dict):
+            return None
+        canon_args = json.dumps(_canonicalize_json_value(args), sort_keys=True, ensure_ascii=False)
+        out.append((str(item["name"]).strip(), canon_args))
+    out.sort()
+    return out
+
+
+def extract_tool_calls(text: str) -> list[tuple[str, str]] | None:
+    body = text.split("</think>")[-1] if "</think>" in text else text
+    raw_blocks = re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", body, flags=re.DOTALL)
+    if not raw_blocks:
+        return None
+    parsed = []
+    for blk in raw_blocks:
+        try:
+            obj = json.loads(blk.strip())
+        except Exception:
+            return None
+        parsed.append(obj)
+    return _canonical_tool_calls_list(parsed)
+
+
+def _has_tool_think_format(text: str) -> bool:
+    open_idx = text.find("<think>")
+    close_idx = text.find("</think>")
+    call_idx = text.find("<tool_call>")
+    return open_idx != -1 and close_idx > open_idx and call_idx > close_idx
+
+
 def _effort_budget(cfg: Config, effort: str) -> int:
     if effort == "low":
         return int(getattr(cfg, "grpo_low_budget", 320))
@@ -114,16 +174,21 @@ def _effort_budget(cfg: Config, effort: str) -> int:
 
 def _score_completion(
     text: str,
-    answer: str,
+    answer,
     comp_len: int,
     target_budget: int,
     *,
     format_reward: float = 0.0,
     budget_penalty: float = 0.15,
 ) -> tuple[float, bool]:
-    pred = extract_answer(text)
-    has_fmt = _has_think_format(text)
-    is_correct = pred == answer
+    if isinstance(answer, list):
+        pred = extract_tool_calls(text)
+        has_fmt = _has_tool_think_format(text)
+        is_correct = pred is not None and pred == answer
+    else:
+        pred = extract_answer(text)
+        has_fmt = _has_think_format(text)
+        is_correct = pred == answer
     if is_correct:
         base = 1.0 if has_fmt else 0.85
         if budget_penalty > 0.0 and target_budget > 0 and comp_len > target_budget:
@@ -212,12 +277,27 @@ def _arc_prompts(cfg: Config, seed_offset: int = 0):
             yield prompt, ans
 
 
+def _tool_prompts(cfg: Config, seed_offset: int = 0):
+    skip_n = max(64, int(getattr(cfg, "grpo_eval_samples", 64)))
+    for ex in stream_source(_APIGEN_TOOL_SOURCE, seed=cfg.seed + seed_offset, buffer_size=256, data_dir=cfg.data_dir):
+        ex_id = ex.get("id")
+        if isinstance(ex_id, int) and ex_id < skip_n * 2:
+            continue
+        query = (ex.get("query") or "").strip()
+        tools = _extract_tools_list(ex.get("tools"))
+        raw_ans = _parse_json_or_literal(ex.get("answers"))
+        canon = _canonical_tool_calls_list(raw_ans)
+        if query and tools and canon is not None:
+            yield query, canon, format_tools_system_block(tools)
+
+
 def _prompt_stream(cfg: Config, seed_offset: int = 0):
     sources = [
-        ("gsm8k", getattr(cfg, "grpo_gsm8k_weight", 0.30), lambda: _gsm8k_prompts(cfg, seed_offset)),
-        ("math", getattr(cfg, "grpo_math_weight", 0.30), lambda: _math_prompts(cfg, seed_offset)),
-        ("openmath", getattr(cfg, "grpo_openmath_weight", 0.20), lambda: _openmath_prompts(cfg, seed_offset)),
-        ("arc", getattr(cfg, "grpo_arc_weight", 0.20), lambda: _arc_prompts(cfg, seed_offset)),
+        ("gsm8k", getattr(cfg, "grpo_gsm8k_weight", 0.30), lambda: ((q, a, "") for q, a in _gsm8k_prompts(cfg, seed_offset))),
+        ("math", getattr(cfg, "grpo_math_weight", 0.35), lambda: ((q, a, "") for q, a in _math_prompts(cfg, seed_offset))),
+        ("openmath", getattr(cfg, "grpo_openmath_weight", 0.25), lambda: ((q, a, "") for q, a in _openmath_prompts(cfg, seed_offset))),
+        ("tool", getattr(cfg, "grpo_tool_weight", 0.10), lambda: _tool_prompts(cfg, seed_offset)),
+        ("arc", getattr(cfg, "grpo_arc_weight", 0.0), lambda: ((q, a, "") for q, a in _arc_prompts(cfg, seed_offset))),
     ]
     sources = [s for s in sources if s[1] > 0]
     rng = random.Random(cfg.seed + seed_offset)
@@ -255,13 +335,15 @@ def _sample_group(model: Model, tok, prompt_ids: list[int], group_size: int, max
         return [[] for _ in range(G)]
     max_new = max(1, min(max_new_tokens, model.cfg.max_seq_len - len(prompt_ids)))
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    end_id = tok.convert_tokens_to_ids("<|end|>") if hasattr(tok, "convert_tokens_to_ids") else None
+    stop_ids = set()
     unk_id = getattr(tok, "unk_token_id", None)
-    stop_ids = {
-        int(cand)
-        for cand in (tok.eos_token_id, end_id)
-        if isinstance(cand, int) and cand >= 0 and cand != unk_id
-    }
+    cands = [tok.eos_token_id]
+    if hasattr(tok, "convert_tokens_to_ids"):
+        for marker in ("<|im_end|>", "<|endoftext|>", "<|end|>"):
+            cands.append(tok.convert_tokens_to_ids(marker))
+    for cand in cands:
+        if isinstance(cand, int) and cand >= 0 and cand != unk_id:
+            stop_ids.add(int(cand))
     x = torch.tensor([prompt_ids], dtype=torch.long, device=device).expand(G, -1).contiguous()
     completions: list[list[int]] = [[] for _ in range(G)]
     finished = [False] * G
@@ -313,13 +395,15 @@ def _sample_multi_prompts(
     L_max = max(len(p) for p in valid_prompts)
     max_new = max(1, min(max_new_tokens, model.cfg.max_seq_len - L_max))
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    end_id = tok.convert_tokens_to_ids("<|end|>") if hasattr(tok, "convert_tokens_to_ids") else None
+    stop_ids = set()
     unk_id = getattr(tok, "unk_token_id", None)
-    stop_ids = {
-        int(cand)
-        for cand in (tok.eos_token_id, end_id)
-        if isinstance(cand, int) and cand >= 0 and cand != unk_id
-    }
+    cands = [tok.eos_token_id]
+    if hasattr(tok, "convert_tokens_to_ids"):
+        for marker in ("<|im_end|>", "<|endoftext|>", "<|end|>"):
+            cands.append(tok.convert_tokens_to_ids(marker))
+    for cand in cands:
+        if isinstance(cand, int) and cand >= 0 and cand != unk_id:
+            stop_ids.add(int(cand))
     first_logits_list = []
     prefill_kvs = []
     for p in valid_prompts:
@@ -527,6 +611,15 @@ def _score_candidate_batch(
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     format_reward = float(getattr(cfg, "grpo_format_reward", 0.0))
     budget_penalty = float(getattr(cfg, "grpo_budget_penalty", 0.15))
+    stop_ids = set()
+    unk_id = getattr(tok, "unk_token_id", None)
+    cands = [tok.eos_token_id]
+    if hasattr(tok, "convert_tokens_to_ids"):
+        for marker in ("<|im_end|>", "<|endoftext|>", "<|end|>"):
+            cands.append(tok.convert_tokens_to_ids(marker))
+    for cand in cands:
+        if isinstance(cand, int) and cand >= 0 and cand != unk_id:
+            stop_ids.add(int(cand))
     all_completions = _sample_multi_prompts(
         model, tok, prompt_list, cfg.grpo_group_size, max_new, cfg.grpo_temperature, device
     )
@@ -549,21 +642,27 @@ def _score_candidate_batch(
                 format_reward=format_reward,
                 budget_penalty=budget_penalty,
             )
-            scored.append((comp_ids, reward, is_correct))
+            truncated = len(comp_ids) >= max_new and (not stop_ids or comp_ids[-1] not in stop_ids)
+            scored.append((comp_ids, reward, is_correct, truncated))
         rewards = torch.tensor([s[1] for s in scored], dtype=torch.float32)
         reward_sum += float(rewards.sum().item())
         reward_count += len(scored)
         if len(accepted) >= needed:
             continue
-        n_correct = sum(1 for s in scored if s[2])
-        if n_correct == 0 or n_correct == len(scored) or float(rewards.std(unbiased=False).item()) == 0.0:
+        has_finished_neg = any((not s[2]) and (not s[3]) for s in scored)
+        kept = [s for s in scored if s[2] or (not s[3]) or (not has_finished_neg)]
+        n_correct = sum(1 for s in kept if s[2])
+        if len(kept) < 2 or n_correct == 0 or n_correct == len(kept):
             continue
-        comp_only = [s[0] for s in scored]
+        kept_rewards = torch.tensor([s[1] for s in kept], dtype=torch.float32)
+        if float(kept_rewards.std(unbiased=False).item()) == 0.0:
+            continue
+        comp_only = [s[0] for s in kept]
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
             old_logps = _completion_logprobs_batch(model, prompt_ids, comp_only, device)
             ref_logps = _completion_logprobs_batch(ref_model, prompt_ids, comp_only, device)
         rollouts = []
-        for (comp_ids, reward, is_correct), old_logp, ref_logp in zip(scored, old_logps, ref_logps):
+        for (comp_ids, reward, is_correct, _), old_logp, ref_logp in zip(kept, old_logps, ref_logps):
             if old_logp.numel() == 0 or ref_logp.numel() == 0:
                 continue
             rollouts.append((comp_ids, old_logp.detach(), ref_logp.detach(), reward, is_correct))
@@ -654,6 +753,27 @@ def _eval_split_examples(cfg: Config) -> dict[str, list[tuple[str, str]]]:
     except Exception as exc:
         print(f"[grpo] arc eval skipped: {type(exc).__name__}: {exc}")
 
+    try:
+        ds = load_dataset("argilla/apigen-function-calling", split="train", cache_dir=cache_dir)
+        max_eval_id = max(64, per_bench) * 2
+        items = []
+        for ex in ds:
+            ex_id = ex.get("id")
+            if isinstance(ex_id, int) and ex_id >= max_eval_id:
+                break
+            query = (ex.get("query") or "").strip()
+            tools = _extract_tools_list(ex.get("tools"))
+            raw_ans = _parse_json_or_literal(ex.get("answers"))
+            canon = _canonical_tool_calls_list(raw_ans)
+            if query and tools and canon is not None:
+                items.append((query, canon, format_tools_system_block(tools)))
+                if len(items) >= per_bench:
+                    break
+        if items:
+            out["tool"] = items
+    except Exception as exc:
+        print(f"[grpo] tool eval skipped: {type(exc).__name__}: {exc}")
+
     return out
 
 
@@ -670,10 +790,17 @@ def evaluate_grpo(model: Model, cfg: Config, tok, device: torch.device) -> tuple
         correct = 0
         prompt_ids_all = []
         answers_all = []
-        for question, ans in items:
+        for entry in items:
+            if len(entry) == 3:
+                question, ans, extra_sys = entry
+            else:
+                question, ans, extra_sys = entry[0], entry[1], ""
+            sys_content = effort_system_prompt("medium")
+            if extra_sys:
+                sys_content = f"{sys_content}\n\n{extra_sys}"
             prompt_text = tok.apply_chat_template(
                 [
-                    {"role": "system", "content": effort_system_prompt("medium")},
+                    {"role": "system", "content": sys_content},
                     {"role": "user", "content": question},
                 ],
                 tokenize=False,
@@ -687,9 +814,15 @@ def evaluate_grpo(model: Model, cfg: Config, tok, device: torch.device) -> tuple
             comps = _sample_multi_prompts(model, tok, sub_p, 1, eval_budget, 0.0, device)
             for comp_group, ans in zip(comps, sub_a):
                 comp_ids = comp_group[0] if comp_group else []
-                pred = extract_answer(tok.decode(comp_ids, skip_special_tokens=True))
-                if pred == ans:
-                    correct += 1
+                decoded = tok.decode(comp_ids, skip_special_tokens=True)
+                if isinstance(ans, list):
+                    pred = extract_tool_calls(decoded)
+                    if pred is not None and pred == ans:
+                        correct += 1
+                else:
+                    pred = extract_answer(decoded)
+                    if pred == ans:
+                        correct += 1
         scores[f"{name}_acc"] = correct / len(items)
     try:
         lm_loss, _ = evaluate_lm(model, cfg, tok, device)
@@ -733,22 +866,24 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
     torch.manual_seed(cfg.seed)
-    rl_cfg = Config(**{**vars(cfg), "use_mtp": False})
+    ckpt_payload = torch.load(checkpoint, map_location=device, weights_only=False) if (checkpoint and os.path.exists(checkpoint)) else None
+    rl_overrides = {"use_mtp": False}
+    if isinstance(ckpt_payload, dict) and isinstance(ckpt_payload.get("config"), dict):
+        for k in ("max_seq_len", "rope_theta", "rope_scaling_factor", "rope_original_max_len", "rope_yarn_beta_fast", "rope_yarn_beta_slow"):
+            if hasattr(cfg, k) and ckpt_payload["config"].get(k) is not None:
+                rl_overrides[k] = ckpt_payload["config"][k]
+    rl_cfg = Config(**{**vars(cfg), **rl_overrides})
     model = Model(rl_cfg).to(device)
     ref_model = Model(rl_cfg).to(device)
     start_step = 0
     optimizer = build_adamw(model, lr=cfg.grpo_lr, weight_decay=0.0)
-    if checkpoint and os.path.exists(checkpoint):
-        ckpt_payload = torch.load(checkpoint, map_location=device, weights_only=False)
+    if ckpt_payload is not None:
         if isinstance(ckpt_payload, dict) and "model" in ckpt_payload:
             clean_m = {k: v for k, v in _strip_compile_prefix(ckpt_payload["model"]).items() if not k.startswith("mtp.")}
             model.load_state_dict(clean_m)
-            if "ref_model" in ckpt_payload:
+            if ckpt_payload.get("stage") == "grpo" and "ref_model" in ckpt_payload and "optimizer" in ckpt_payload:
                 clean_r = {k: v for k, v in _strip_compile_prefix(ckpt_payload["ref_model"]).items() if not k.startswith("mtp.")}
                 ref_model.load_state_dict(clean_r)
-            else:
-                ref_model.load_state_dict(model.state_dict())
-            if "ref_model" in ckpt_payload and "optimizer" in ckpt_payload:
                 optimizer.load_state_dict(ckpt_payload["optimizer"])
                 start_step = int(ckpt_payload.get("step", 0))
                 if "rng_torch" in ckpt_payload:
@@ -759,11 +894,14 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                         torch.cuda.set_rng_state_all(cuda_states)
                     elif cuda_states:
                         torch.cuda.set_rng_state(cuda_states[0])
+            else:
+                ref_model.load_state_dict(model.state_dict())
         else:
             load_model_checkpoint(checkpoint, model, device)
             ref_model.load_state_dict(model.state_dict())
     else:
         ref_model.load_state_dict(model.state_dict())
+    cfg = rl_cfg
     _sync_tied_embeddings(model)
     _sync_tied_embeddings(ref_model)
     ref_model.eval()
@@ -819,18 +957,21 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
             candidates = []
             for _ in range(batch_p):
                 try:
-                    question, answer = next(prompt_iter)
+                    question, answer, extra_sys = next(prompt_iter)
                 except StopIteration:
                     stream_epoch += 1
                     prompt_iter = iter(_prompt_stream(cfg, seed_offset=stream_epoch))
                     try:
-                        question, answer = next(prompt_iter)
+                        question, answer, extra_sys = next(prompt_iter)
                     except StopIteration as exc:
                         raise RuntimeError("No GRPO prompt sources available") from exc
                 effort = effort_rng.choices(("low", "medium", "high"), weights=(0.3, 0.4, 0.3), k=1)[0]
+                sys_content = effort_system_prompt(effort)
+                if extra_sys:
+                    sys_content = f"{sys_content}\n\n{extra_sys}"
                 prompt_text = tok.apply_chat_template(
                     [
-                        {"role": "system", "content": effort_system_prompt(effort)},
+                        {"role": "system", "content": sys_content},
                         {"role": "user", "content": question},
                     ],
                     tokenize=False,
@@ -851,12 +992,14 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
         total_tokens = sum(int(old_logp.numel()) for _, rollouts, _ in active_groups for _, old_logp, _, _, _ in rollouts)
         local_seqs = sum(len(rollouts) for _, rollouts, _ in active_groups)
         if is_ddp:
-            seq_t = torch.tensor([float(local_seqs)], device=device, dtype=torch.float64)
-            dist.all_reduce(seq_t, op=dist.ReduceOp.SUM)
-            global_seqs = int(seq_t.item())
+            cnt_t = torch.tensor([float(local_seqs), float(total_tokens)], device=device, dtype=torch.float64)
+            dist.all_reduce(cnt_t, op=dist.ReduceOp.SUM)
+            global_seqs = int(cnt_t[0].item())
+            global_tokens = int(cnt_t[1].item())
         else:
             global_seqs = local_seqs
-        if global_seqs > 0:
+            global_tokens = total_tokens
+        if global_seqs > 0 and global_tokens > 0:
             if total_tokens > 0 and local_seqs > 0:
                 for prompt_ids, rollouts, advantages in active_groups:
                     comp_list = [r[0] for r in rollouts]
@@ -864,7 +1007,8 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                         new_logps = _completion_logprobs_batch(model, prompt_ids, comp_list, device)
                         group_loss = torch.zeros((), dtype=torch.float32, device=device)
                         for new_logp, (_, old_logp, ref_logp, _, _), adv in zip(new_logps, rollouts, advantages):
-                            if new_logp.numel() == 0:
+                            n_tok = int(new_logp.numel())
+                            if n_tok == 0:
                                 continue
                             adv_t = torch.tensor(adv, dtype=torch.float32, device=device)
                             kl_tok = _kl_k3(new_logp, ref_logp)
@@ -872,9 +1016,16 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                                 ratio = torch.exp((new_logp - old_logp).clamp(min=-20.0, max=20.0))
                                 tau = tau_pos if adv >= 0.0 else tau_neg
                                 pg_tok = -(4.0 / tau) * torch.sigmoid(tau * (ratio - 1.0)) * adv_t
-                                seq_loss = pg_tok.mean() + cfg.grpo_kl_coef * kl_tok.mean()
-                                loss_piece = seq_loss / global_seqs
-                                loss_sum += float(seq_loss.item())
+                                tok_loss = pg_tok.sum() + cfg.grpo_kl_coef * kl_tok.sum()
+                                loss_piece = tok_loss / global_tokens
+                                loss_sum += float(tok_loss.item())
+                            elif loss_type == "cispo":
+                                ratio = torch.exp((new_logp - old_logp).clamp(min=-20.0, max=20.0))
+                                clipped_is = torch.clamp(ratio, 1.0 - clip_eps_low, 1.0 + clip_eps_high).detach()
+                                pg_tok = -(clipped_is * new_logp * adv_t)
+                                tok_loss = pg_tok.sum() + cfg.grpo_kl_coef * kl_tok.sum()
+                                loss_piece = tok_loss / global_tokens
+                                loss_sum += float(tok_loss.item())
                             elif loss_type == "gspo":
                                 seq_ratio = torch.exp((new_logp - old_logp).mean().clamp(min=-20.0, max=20.0))
                                 pg_seq = -torch.min(
@@ -883,16 +1034,16 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
                                 )
                                 seq_loss = pg_seq + cfg.grpo_kl_coef * kl_tok.mean()
                                 loss_piece = seq_loss / global_seqs
-                                loss_sum += float(seq_loss.item())
+                                loss_sum += float(seq_loss.item()) * n_tok
                             else:
                                 ratio = torch.exp((new_logp - old_logp).clamp(min=-20.0, max=20.0))
                                 pg_tok = -torch.min(
                                     ratio * adv_t,
                                     torch.clamp(ratio, 1.0 - clip_eps_low, 1.0 + clip_eps_high) * adv_t,
                                 )
-                                seq_loss = pg_tok.mean() + cfg.grpo_kl_coef * kl_tok.mean()
-                                loss_piece = seq_loss / global_seqs
-                                loss_sum += float(seq_loss.item())
+                                tok_loss = pg_tok.sum() + cfg.grpo_kl_coef * kl_tok.sum()
+                                loss_piece = tok_loss / global_tokens
+                                loss_sum += float(tok_loss.item())
                             group_loss = group_loss + loss_piece
                     if group_loss.requires_grad:
                         group_loss.backward()
@@ -912,7 +1063,7 @@ def train_grpo(cfg: Config, tok, device: torch.device | None = None, checkpoint:
         else:
             g_rsum, g_rcnt, g_lsum, g_groups = reward_sum, reward_count, loss_sum, len(active_groups)
         avg_reward = g_rsum / max(1, g_rcnt)
-        avg_loss = g_lsum / max(1, global_seqs)
+        avg_loss = g_lsum / max(1, global_tokens)
         metrics = {"reward": avg_reward, "loss": avg_loss}
         if is_main and (step == 1 or step % cfg.log_interval == 0 or step == total_steps):
             elapsed = max(time.time() - start, 1e-9)
@@ -982,7 +1133,9 @@ if __name__ == "__main__":
         checkpoint = sys.argv[1]
     else:
         latest_grpo, _, _ = stage_paths(cfg, "grpo")
-        handoff = stage_handoff_path(cfg, "sft")
+        opd_handoff = stage_handoff_path(cfg, "opd")
+        sft_handoff = stage_handoff_path(cfg, "sft")
+        handoff = opd_handoff if (getattr(cfg, "opd_teacher_model", None) and os.path.exists(opd_handoff)) else sft_handoff
         checkpoint = latest_grpo if os.path.exists(latest_grpo) else (handoff if os.path.exists(handoff) else cfg.resume_path)
     train_grpo(cfg, load_tokenizer(max_vocab=cfg.vocab_size, data_dir=cfg.data_dir), checkpoint=checkpoint)
     if dist.is_initialized():

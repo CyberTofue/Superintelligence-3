@@ -38,7 +38,7 @@ class Source:
 
 
 SOURCES: dict[str, Source] = {
-    "fineweb_edu": Source("fineweb_edu", "HuggingFaceFW/fineweb-edu", "sample-100BT", "train", ("text",)),
+    "fineweb_edu": Source("fineweb_edu", "HuggingFaceFW/fineweb-edu", None, "train", ("text",)),
     "stackv2_edu": Source("stackv2_edu", "common-pile/stackv2_edu_filtered", None, "train", ("text",)),
     "openwebmath": Source("openwebmath", "open-web-math/open-web-math", None, "train", ("text",)),
     "code_reasoning": Source("code_reasoning", "nvidia/OpenCodeReasoning", "split_0", "split_0", ("input", "output")),
@@ -127,7 +127,7 @@ def _extract(example: dict, keys: tuple[str, ...]) -> str:
             parts.append(text)
     if not parts:
         parts = [text for value in example.values() if len(text := _as_text(value)) > 64]
-    return "\n".join(parts)[:100_000]
+    return "\n".join(parts)[:250_000]
 
 
 _RESOLVED_FILES: dict[tuple[str, str], tuple[list[str], str]] = {}
@@ -481,8 +481,9 @@ class ShardLoader(torch.utils.data.IterableDataset):
         rng = random.Random(self.cfg.seed + self.seed_offset)
         rng.shuffle(my_files)
         stride = bs * p1_seq
+        shard_dtype = np.uint32 if int(getattr(self.cfg, "vocab_size", 32064)) > 65535 else np.uint16
         for path in my_files:
-            arr = np.memmap(path, dtype=np.uint16, mode="r")
+            arr = np.memmap(path, dtype=shard_dtype, mode="r")
             n_batches = (len(arr) - 1) // stride
             if n_batches <= 0:
                 continue

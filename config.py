@@ -4,14 +4,14 @@ from dataclasses import dataclass
 @dataclass
 class Config:
 
-    vocab_size: int = 32064
+    vocab_size: int = 151936
     d_model: int = 1024
     n_layers: int = 28
     n_heads: int = 16
     n_kv_heads: int = 4
     d_ff: int = 2816
-    max_seq_len: int = 8192
-    rope_theta: float = 500_000.0
+    max_seq_len: int = 16384
+    rope_theta: float = 1_000_000.0
     rope_local_theta: float = 10_000.0
     sliding_window: int = 1024
     global_attention_every: int = 4
@@ -24,12 +24,13 @@ class Config:
     attn_res_blocks: int = 7
     use_mtp: bool = True
     mtp_loss_weight: float = 0.1
+    grad_checkpointing: bool = True
 
     dropout: float = 0.0
     weight_decay: float = 0.1
     grad_clip: float = 1.0
 
-    micro_batch_size: int = 4
+    micro_batch_size: int = 2
     grad_accum_steps: int = 16
     lr: float = 4e-4
     min_lr: float = 4e-5
@@ -42,7 +43,7 @@ class Config:
     muon_normuon: bool = True
     muon_beta2: float = 0.95
     warmup_steps: int = 2000
-    cooldown_fraction: float = 0.1
+    cooldown_fraction: float = 0.15
     phase1_fraction: float = 0.7
     total_tokens: int = 100_000_000_000
 
@@ -63,35 +64,52 @@ class Config:
     pretrain_output: str = "checkpoints/pretrain/latest.pt"
     resume_path: str | None = None
 
-    sft_steps: int = 3000
-    sft_lr: float = 1e-4
-    sft_min_lr: float = 5e-6
-    sft_warmup_steps: int = 150
+    sft_max_seq_len: int = 16384
+    sft_steps: int = 4000
+    sft_lr: float = 8e-5
+    sft_min_lr: float = 4e-6
+    sft_warmup_steps: int = 200
     sft_eval_interval: int = 250
     sft_eval_steps: int = 8
     sft_bench_interval: int = 500
     sft_save_interval: int = 250
     sft_none_fraction: float = 0.10
-    sft_low_max_tokens: int = 256
-    sft_medium_max_tokens: int = 1024
+    sft_low_max_tokens: int = 320
+    sft_medium_max_tokens: int = 1280
     sft_high_max_tokens: int = 4096
-    sft_openmath2_weight: float = 0.14
-    sft_metamath_weight: float = 0.12
-    sft_gsm8k_weight: float = 0.10
-    sft_math_weight: float = 0.12
-    sft_openmath_weight: float = 0.12
-    sft_opencode_weight: float = 0.10
+    sft_openmath2_weight: float = 0.12
+    sft_metamath_weight: float = 0.10
+    sft_gsm8k_weight: float = 0.08
+    sft_math_weight: float = 0.11
+    sft_openmath_weight: float = 0.13
+    sft_opencode_weight: float = 0.11
     sft_science_weight: float = 0.05
-    sft_sciq_weight: float = 0.04
+    sft_sciq_weight: float = 0.03
     sft_arc_weight: float = 0.01
-    sft_chat_weight: float = 0.20
+    sft_chat_weight: float = 0.18
+    sft_tool_weight: float = 0.08
     sft_output: str = "checkpoints/sft/latest.pt"
+
+    opd_teacher_model: str | None = "Qwen/Qwen3-8B"
+    opd_steps: int = 800
+    opd_prompts_per_step: int = 4
+    opd_group_size: int = 4
+    opd_lr: float = 6e-6
+    opd_min_lr: float = 6e-7
+    opd_warmup_steps: int = 40
+    opd_kl_coef: float = 0.01
+    opd_adv_clip: float = 5.0
+    opd_max_new_tokens: int = 1024
+    opd_temperature: float = 0.85
+    opd_eval_interval: int = 100
+    opd_save_interval: int = 100
+    opd_output: str = "checkpoints/opd/latest.pt"
 
     grpo_steps: int = 2000
     grpo_prompts_per_step: int = 4
     grpo_group_size: int = 8
-    grpo_lr: float = 6e-6
-    grpo_min_lr: float = 6e-7
+    grpo_lr: float = 5e-6
+    grpo_min_lr: float = 5e-7
     grpo_warmup_steps: int = 100
     grpo_kl_coef: float = 0.02
     grpo_clip_eps: float = 0.2
@@ -101,18 +119,19 @@ class Config:
     grpo_tau_neg: float = 1.05
     grpo_format_reward: float = 0.0
     grpo_budget_penalty: float = 0.15
-    grpo_low_budget: int = 320
-    grpo_medium_budget: int = 960
-    grpo_high_budget: int = 2560
+    grpo_low_budget: int = 384
+    grpo_medium_budget: int = 1024
+    grpo_high_budget: int = 3072
     grpo_max_new_tokens: int = 1536
     grpo_temperature: float = 0.85
     grpo_max_resample_factor: int = 8
     grpo_rollout_prompts: int = 4
     grpo_eval_interval: int = 100
     grpo_eval_samples: int = 64
-    grpo_gsm8k_weight: float = 0.40
+    grpo_gsm8k_weight: float = 0.32
     grpo_math_weight: float = 0.35
-    grpo_openmath_weight: float = 0.25
+    grpo_openmath_weight: float = 0.23
+    grpo_tool_weight: float = 0.10
     grpo_arc_weight: float = 0.0
     grpo_save_interval: int = 100
     grpo_output: str = "checkpoints/grpo/latest.pt"

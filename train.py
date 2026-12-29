@@ -1,4 +1,5 @@
 import contextlib
+import datetime
 import inspect
 import math
 import os
@@ -49,7 +50,7 @@ def _dist_info() -> tuple[int, int, int, bool]:
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     if not dist.is_initialized():
         backend = "nccl" if torch.cuda.is_available() else "gloo"
-        dist.init_process_group(backend=backend)
+        dist.init_process_group(backend=backend, timeout=datetime.timedelta(hours=2))
     return rank, world, local_rank, True
 
 
@@ -384,8 +385,46 @@ def load_checkpoint(path: str, model: Model, muon: Muon, adam: optim.AdamW, devi
     return int(payload["step"]), int(payload["tokens_seen"])
 
 
-def _compute_pretrain_loss(model_fn, xb: torch.Tensor, yb: torch.Tensor, eos_id: int | None, block_masks, use_mtp: bool, mtp_weight: float):
+def _chunked_ce_and_acc(raw_model: Model, hidden: torch.Tensor, targets: torch.Tensor, chunk_size: int = 2048) -> tuple[torch.Tensor, int, int]:
+    B, T, D = hidden.shape
+    flat_h = hidden.reshape(B * T, D)
+    flat_t = targets.reshape(B * T)
+    valid_total = int((flat_t != -100).sum().item())
+    if valid_total == 0:
+        return hidden.sum() * 0.0, 0, 0
+    loss_sum = torch.zeros((), dtype=torch.float32, device=hidden.device)
+    correct = 0
+    for off in range(0, flat_h.size(0), chunk_size):
+        h_c = flat_h[off : off + chunk_size]
+        t_c = flat_t[off : off + chunk_size]
+        logits_c = raw_model._project_logits(h_c)
+        loss_sum = loss_sum + F.cross_entropy(logits_c, t_c, ignore_index=-100, reduction="sum").float()
+        with torch.no_grad():
+            m = t_c != -100
+            correct += int(((logits_c.argmax(dim=-1) == t_c) & m).sum().item())
+    return loss_sum / valid_total, correct, valid_total
+
+
+def _compute_pretrain_loss(model_fn, raw_model: Model, xb: torch.Tensor, yb: torch.Tensor, eos_id: int | None, block_masks, use_mtp: bool, mtp_weight: float):
     targets = yb.masked_fill(xb == eos_id, -100) if eos_id is not None else yb
+    use_chunked = xb.shape[1] > 2048 or int(getattr(raw_model.cfg, "vocab_size", 32064)) > 65535
+    if use_chunked:
+        if use_mtp and xb.shape[1] > 2:
+            hidden, mtp_hidden = model_fn(xb, eos_token_id=eos_id, block_masks=block_masks, return_mtp=True, return_hidden=True)
+            main_loss, correct, valid_toks = _chunked_ce_and_acc(raw_model, hidden, targets)
+            mtp_targets = yb[:, 1:]
+            if eos_id is not None:
+                cross_doc = (xb[:, :-1] == eos_id) | (xb[:, 1:] == eos_id)
+                mtp_targets = mtp_targets.masked_fill(cross_doc, -100)
+            if (mtp_targets != -100).any():
+                mtp_loss, _, _ = _chunked_ce_and_acc(raw_model, mtp_hidden, mtp_targets)
+                total_loss = main_loss + mtp_weight * mtp_loss
+            else:
+                total_loss = main_loss
+            return main_loss, total_loss, correct, valid_toks
+        hidden = model_fn(xb, eos_token_id=eos_id, block_masks=block_masks, return_hidden=True)
+        main_loss, correct, valid_toks = _chunked_ce_and_acc(raw_model, hidden, targets)
+        return main_loss, main_loss, correct, valid_toks
     if use_mtp and xb.shape[1] > 2:
         logits, mtp_logits = model_fn(xb, eos_token_id=eos_id, block_masks=block_masks, return_mtp=True)
         main_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-100)
@@ -398,10 +437,18 @@ def _compute_pretrain_loss(model_fn, xb: torch.Tensor, yb: torch.Tensor, eos_id:
             total_loss = main_loss + mtp_weight * mtp_loss
         else:
             total_loss = main_loss
-        return logits, targets, main_loss, total_loss
+        with torch.no_grad():
+            mask = targets != -100
+            correct = int(((logits.argmax(dim=-1) == targets) & mask).sum().item())
+            valid_toks = int(mask.sum().item())
+        return main_loss, total_loss, correct, valid_toks
     logits = model_fn(xb, eos_token_id=eos_id, block_masks=block_masks)
     main_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-100)
-    return logits, targets, main_loss, main_loss
+    with torch.no_grad():
+        mask = targets != -100
+        correct = int(((logits.argmax(dim=-1) == targets) & mask).sum().item())
+        valid_toks = int(mask.sum().item())
+    return main_loss, main_loss, correct, valid_toks
 
 
 def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str | None = None) -> Model:
@@ -449,7 +496,8 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
                 print(f"[train] torch.compile skipped: {type(exc).__name__}: {exc}")
             train_model = raw_model
             use_compile = False
-    if is_ddp:
+    use_chunked_ddp = is_ddp and (cfg.max_seq_len > 2048 or int(getattr(cfg, "vocab_size", 32064)) > 65535)
+    if is_ddp and not use_chunked_ddp:
         ddp_kwargs = {"device_ids": [local_rank]} if device.type == "cuda" else {}
         train_model = DDP(train_model, **ddp_kwargs)
     use_flex = use_compile
@@ -501,12 +549,12 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
                         print(f"[train] flex_attention disabled: {type(exc).__name__}: {exc}")
                     use_flex = False
                     block_masks = None
-            sync_ctx = train_model.no_sync() if (is_ddp and micro_idx < grad_accum - 1) else contextlib.nullcontext()
+            sync_ctx = train_model.no_sync() if (is_ddp and not use_chunked_ddp and micro_idx < grad_accum - 1) else contextlib.nullcontext()
             with sync_ctx:
                 try:
                     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                        logits, targets, main_loss, total_loss = _compute_pretrain_loss(
-                            train_model, xb, yb, eos_id, block_masks, use_mtp, mtp_weight
+                        main_loss, total_loss, m_corr, m_toks = _compute_pretrain_loss(
+                            train_model, raw_model, xb, yb, eos_id, block_masks, use_mtp, mtp_weight
                         )
                         loss = total_loss / grad_accum
                     loss.backward()
@@ -516,22 +564,20 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
                             print(f"[train] compiled step failed ({type(exc).__name__}: {exc}), falling back to eager")
                         use_compile = False
                         use_flex = False
-                        train_model = DDP(raw_model, device_ids=[local_rank] if device.type == "cuda" else None) if is_ddp else raw_model
+                        train_model = DDP(raw_model, device_ids=[local_rank] if device.type == "cuda" else None) if (is_ddp and not use_chunked_ddp) else raw_model
                         for opt in optimizers:
                             opt.zero_grad(set_to_none=True)
                         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                            logits, targets, main_loss, total_loss = _compute_pretrain_loss(
-                                train_model, xb, yb, eos_id, None, use_mtp, mtp_weight
+                            main_loss, total_loss, m_corr, m_toks = _compute_pretrain_loss(
+                                train_model, raw_model, xb, yb, eos_id, None, use_mtp, mtp_weight
                             )
                             loss = total_loss / grad_accum
                         loss.backward()
                     else:
                         raise
-            with torch.no_grad():
-                mask = targets != -100
-                step_loss += main_loss.item()
-                step_correct += int(((logits.argmax(dim=-1) == targets) & mask).sum().item())
-                step_tokens += int(mask.sum().item())
+            step_loss += float(main_loss.item())
+            step_correct += m_corr
+            step_tokens += m_toks
             micro_done += 1
         if micro_done == 0:
             break
@@ -540,6 +586,13 @@ def train(cfg: Config, tok, device: torch.device | None = None, resume_path: str
             for p in raw_model.parameters():
                 if p.grad is not None:
                     p.grad.mul_(scale)
+        if use_chunked_ddp:
+            for p in raw_model.parameters():
+                if p.requires_grad:
+                    if p.grad is None:
+                        p.grad = torch.zeros_like(p)
+                    dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+                    p.grad.div_(world)
         torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip)
         for opt in optimizers:
             opt.step()

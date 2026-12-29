@@ -16,14 +16,14 @@ class ReasoningLMConfig(PretrainedConfig):
 
     def __init__(
         self,
-        vocab_size=32064,
+        vocab_size=151936,
         hidden_size=1024,
         num_hidden_layers=28,
         num_attention_heads=16,
         num_key_value_heads=4,
         intermediate_size=2816,
-        max_position_embeddings=8192,
-        rope_theta=500000.0,
+        max_position_embeddings=16384,
+        rope_theta=1000000.0,
         rope_local_theta=10000.0,
         sliding_window=1024,
         global_attention_every=4,
@@ -82,6 +82,7 @@ class ReasoningLMForCausalLM(PreTrainedModel, GenerationMixin):
             gated_attention=bool(getattr(config, "gated_attention", False)),
             attn_res_blocks=int(getattr(config, "attn_res_blocks", 0)),
             use_mtp=False,
+            grad_checkpointing=False,
             dropout=0.0,
         )
         self.inner = Model(cfg)
@@ -257,25 +258,15 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
         "tokenizer_name_or_path": tokenizer_name,
         "checkpoint_format": ckpt_format,
     }
-    bos_id = 1 if tokenizer_name == TOKENIZER_NAME else None
-    eos_id = 32000 if tokenizer_name == TOKENIZER_NAME else None
-    pad_id = 32000 if tokenizer_name == TOKENIZER_NAME else None
-    stop_ids = [32007, 32000] if tokenizer_name == TOKENIZER_NAME else []
+    bos_id = None
+    eos_id = 151645 if tokenizer_name == TOKENIZER_NAME else None
+    pad_id = 151643 if tokenizer_name == TOKENIZER_NAME else None
+    stop_ids = [151645, 151643] if tokenizer_name == TOKENIZER_NAME else []
     if save_tokenizer:
         try:
-            from tokenizer import load_tokenizer
+            from tokenizer import CHAT_TEMPLATE, load_tokenizer
             tok = load_tokenizer(tokenizer_name, data_dir=merged["data_dir"])
-            chat_template_str = (
-                "{% for message in messages %}"
-                "{% if message['role'] == 'system' %}{{'<|system|>\n' + message['content'] + '<|end|>\n'}}"
-                "{% elif message['role'] == 'user' %}{{'<|user|>\n' + message['content'] + '<|end|>\n'}}"
-                "{% elif message['role'] == 'assistant' %}"
-                "{% set content = message['content'] %}"
-                "{% if '</think>' in content %}{% set content = content.split('</think>')[-1].lstrip() %}{% endif %}"
-                "{{'<|assistant|>\n' + content + '<|end|>\n'}}"
-                "{% endif %}{% endfor %}"
-                "{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% else %}{{ eos_token }}{% endif %}"
-            )
+            chat_template_str = CHAT_TEMPLATE
             tok.chat_template = chat_template_str
             tok.save_pretrained(output_dir)
             if tok.bos_token_id is not None:
@@ -287,7 +278,12 @@ def export_checkpoint(checkpoint_path: str, output_dir: str, save_tokenizer: boo
             elif eos_id is not None:
                 pad_id = eos_id
             resolved_stops = []
-            for cand in (tok.convert_tokens_to_ids("<|end|>"), tok.eos_token_id):
+            for cand in (
+                tok.convert_tokens_to_ids("<|im_end|>"),
+                tok.convert_tokens_to_ids("<|endoftext|>"),
+                tok.convert_tokens_to_ids("<|end|>"),
+                tok.eos_token_id,
+            ):
                 if isinstance(cand, int) and cand >= 0 and cand != tok.unk_token_id and cand not in resolved_stops:
                     resolved_stops.append(cand)
             if resolved_stops:
@@ -339,7 +335,7 @@ def export_stage(cfg, stage: str) -> None:
 def export_latest_completed_stage(cfg=None) -> str | None:
     if cfg is None:
         cfg = Config()
-    for stage in ("grpo", "sft", "pretrain"):
+    for stage in ("grpo", "opd", "sft", "pretrain"):
         if stage_complete(cfg, stage):
             export_stage(cfg, stage)
             return stage
