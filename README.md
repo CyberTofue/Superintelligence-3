@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/python-3.10%2B-3776ab" alt="Python" />
   <img src="https://img.shields.io/badge/pytorch-2.4%2B-ee4c2c" alt="PyTorch" />
   <img src="https://img.shields.io/badge/params-471.9M-d97706" alt="Params" />
-  <img src="https://img.shields.io/badge/tokens-100B-7c3aed" alt="Tokens" />
+  <img src="https://img.shields.io/badge/tokens-500B-7c3aed" alt="Tokens" />
   <img src="https://img.shields.io/badge/context-16K-0284c7" alt="Context" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-65a30d" alt="License" />
 </p>
@@ -41,7 +41,7 @@
 
 ## Training Pipeline
 
-1. **Pretraining**: 100B tokens at `16K` context across a 70/30 two-phase curriculum of general, educational (full 1.3T FineWeb-Edu), math, code, and reasoning data with MTP lookahead loss, local `data/` caching, intra-document attention and boundary loss masking, background prefetching, DDP scaling, and instant resume.
+1. **Pretraining**: 500B tokens (`1,048,576` tokens/step) at `16K` context across a 70/30 two-phase curriculum of general, educational (full 1.3T FineWeb-Edu), math, code, and reasoning data with MTP lookahead loss, local `data/` caching, intra-document attention and boundary loss masking, background prefetching, DDP scaling, and instant resume.
 2. **Supervised Fine-Tuning**: Adaptive Thinking + multi-source effort-bucketed CoT, multi-turn chat, strict output-constraint/JSON hygiene, and native tool-calling distillation (OpenMathInstruct-2, MetaMathQA, GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, SciQ, AI2 ARC, Llama-Nemotron Chat, SmolTalk2, Hermes Reasoning Tool Use, SmolAgents Tool Traces, and APIGen Function Calling) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`), empty `<think></think>` direct responses on simple chat, bidirectional multi-turn topic switches, and Hermes/Qwen3-style `<tool_call>` / `<tool_response>` function calling with length-sorted microbatching, zero weight decay, assistant-only target loss masking, strictly disjoint held-out validation checkpointing, and live greedy benchmark evals.
 3. **On-Policy Distillation**: enabled by default with Apache-2.0 `Qwen/Qwen3-8B` (`opd_teacher_model` in `config.py`; set to `None` on low-VRAM GPUs). Because student and teacher share the exact `Qwen3` tokenizer (`151,936` vocab), `opd.py` runs **multi-GPU DDP dense token-level reverse-KL distillation** normalized across active reasoning and tool-calling tokens.
 4. **Reasoning RL**: budget-aware SAPO (Soft Adaptive Policy Optimization) + CISPO + Dr. GRPO + DAPO (smooth asymmetric temperature-gated trust regions, DAPO token-level normalized loss, DAPO overlong truncation filtering, strict accuracy-only dynamic sampling, parallel multi-prompt KV-cached rollouts, effort-budget rewards, verifiable math + strict JSON tool-call rewards, strictly disjoint train-tail GSM8K/MATH/ARC/Tool + WikiText-103 validation keeping official `test` splits untouched).

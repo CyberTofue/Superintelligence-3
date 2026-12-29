@@ -31,7 +31,7 @@ class Config:
     grad_clip: float = 1.0
 
     micro_batch_size: int = 2
-    grad_accum_steps: int = 16
+    grad_accum_steps: int = 32
     lr: float = 4e-4
     min_lr: float = 4e-5
     muon_lr: float = 4e-4
@@ -45,7 +45,7 @@ class Config:
     warmup_steps: int = 2000
     cooldown_fraction: float = 0.15
     phase1_fraction: float = 0.7
-    total_tokens: int = 100_000_000_000
+    total_tokens: int = 500_000_000_000
 
     log_interval: int = 10
     eval_interval: int = 500
@@ -65,10 +65,10 @@ class Config:
     resume_path: str | None = None
 
     sft_max_seq_len: int = 16384
-    sft_steps: int = 4000
+    sft_steps: int = 5000
     sft_lr: float = 8e-5
     sft_min_lr: float = 4e-6
-    sft_warmup_steps: int = 200
+    sft_warmup_steps: int = 250
     sft_eval_interval: int = 250
     sft_eval_steps: int = 8
     sft_bench_interval: int = 500
@@ -91,12 +91,12 @@ class Config:
     sft_output: str = "checkpoints/sft/latest.pt"
 
     opd_teacher_model: str | None = "Qwen/Qwen3-8B"
-    opd_steps: int = 800
+    opd_steps: int = 1200
     opd_prompts_per_step: int = 4
     opd_group_size: int = 4
     opd_lr: float = 6e-6
     opd_min_lr: float = 6e-7
-    opd_warmup_steps: int = 40
+    opd_warmup_steps: int = 60
     opd_kl_coef: float = 0.01
     opd_adv_clip: float = 5.0
     opd_max_new_tokens: int = 1024
@@ -105,12 +105,12 @@ class Config:
     opd_save_interval: int = 100
     opd_output: str = "checkpoints/opd/latest.pt"
 
-    grpo_steps: int = 2000
+    grpo_steps: int = 2500
     grpo_prompts_per_step: int = 4
     grpo_group_size: int = 8
     grpo_lr: float = 5e-6
     grpo_min_lr: float = 5e-7
-    grpo_warmup_steps: int = 100
+    grpo_warmup_steps: int = 125
     grpo_kl_coef: float = 0.02
     grpo_clip_eps: float = 0.2
     grpo_clip_eps_high: float = 0.28
