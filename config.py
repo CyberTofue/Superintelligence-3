@@ -97,7 +97,7 @@ class Config:
     opd_lr: float = 6e-6
     opd_min_lr: float = 6e-7
     opd_warmup_steps: int = 60
-    opd_kl_coef: float = 0.01
+    opd_kl_coef: float = 0.0
     opd_adv_clip: float = 5.0
     opd_max_new_tokens: int = 1024
     opd_temperature: float = 0.85
@@ -111,7 +111,7 @@ class Config:
     grpo_lr: float = 5e-6
     grpo_min_lr: float = 5e-7
     grpo_warmup_steps: int = 125
-    grpo_kl_coef: float = 0.02
+    grpo_kl_coef: float = 0.001
     grpo_clip_eps: float = 0.2
     grpo_clip_eps_high: float = 0.28
     grpo_loss_type: str = "sapo"
