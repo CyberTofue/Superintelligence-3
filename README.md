@@ -43,7 +43,7 @@
 
 1. **Pretraining**: 500B tokens (`1,048,576` tokens/step) at `16K` context across a 70/30 two-phase curriculum of general, educational (full 1.3T FineWeb-Edu), math, code, and reasoning data with MTP lookahead loss, local `data/` caching, intra-document attention and boundary loss masking, background prefetching, DDP scaling, and instant resume.
 2. **Supervised Fine-Tuning**: Adaptive Thinking + multi-source effort-bucketed CoT, multi-turn chat, strict output-constraint/JSON hygiene, and native tool-calling distillation (OpenMathInstruct-2, MetaMathQA, GSM8K, Hendrycks MATH, OpenMathReasoning, OpenCodeReasoning, Llama-Nemotron Science, SciQ, AI2 ARC, Llama-Nemotron Chat, SmolTalk2, Hermes Reasoning Tool Use, SmolAgents Tool Traces, and APIGen Function Calling) supporting native `<think>...</think>` reasoning effort levels (`none`, `low`, `medium`, `high`), empty `<think></think>` direct responses on simple chat, bidirectional multi-turn topic switches, and Hermes/Qwen3-style `<tool_call>` / `<tool_response>` function calling with length-sorted microbatching, zero weight decay, assistant-only target loss masking, strictly disjoint held-out validation checkpointing, and live greedy benchmark evals.
-3. **On-Policy Distillation**: enabled by default with Apache-2.0 `Qwen/Qwen3-8B` (`opd_teacher_model` in `config.py`; set to `None` on low-VRAM GPUs). Because student and teacher share the exact `Qwen3` tokenizer (`151,936` vocab), `opd.py` runs **multi-GPU DDP dense token-level reverse-KL distillation** normalized across active reasoning and tool-calling tokens.
+3. **On-Policy Distillation**: enabled by default with Apache-2.0 `Qwen/Qwen3-8B` (`opd_teacher_model` in `config.py`; set to `None` on low-VRAM GPUs). Because student and teacher share the exact `Qwen3` tokenizer (`151,936` vocab), `opd.py` runs **multi-GPU DDP dense token-level reverse-KL distillation** normalized across active reasoning and tool-calling tokens (with automatic character-span token projection if a different teacher family is chosen).
 4. **Reasoning RL**: budget-aware SAPO (Soft Adaptive Policy Optimization) + CISPO + Dr. GRPO + DAPO (smooth asymmetric temperature-gated trust regions, DAPO token-level normalized loss, DAPO overlong truncation filtering, strict accuracy-only dynamic sampling, parallel multi-prompt KV-cached rollouts, effort-budget rewards, verifiable math + strict JSON tool-call rewards, strictly disjoint train-tail GSM8K/MATH/ARC/Tool + WikiText-103 validation keeping official `test` splits untouched).
 
 ## Reasoning Effort Levels
@@ -80,7 +80,7 @@ vllm serve <exported-model-dir> \
 | `model.py` | Transformer architecture with Block AttnRes, MTP, FlexAttention, and KV cache |
 | `train.py` | Single-GPU / DDP pretraining, NorMuon Polar Switch + CWD, `1-sqrt` WSD, eval, and sampling |
 | `sft.py` | Single-GPU / DDP Adaptive Thinking effort-bucketed CoT, chat, and tool-calling SFT |
-| `opd.py` | Single-GPU / DDP Reverse-KL on-policy distillation (token-level & cross-tokenizer sequence-level) |
+| `opd.py` | Single-GPU / DDP Reverse-KL on-policy distillation (1:1 & span-projected token-level + sequence fallback) |
 | `grpo.py` | Single-GPU / DDP budget-aware SAPO + CISPO + Dr. GRPO + DAPO math and tool-calling RL |
 | `checkpoints.py` | Checkpoint saving, loading, and stage tracking |
 | `export.py` | Hugging Face export (automatically strips pretraining-only MTP head) |
